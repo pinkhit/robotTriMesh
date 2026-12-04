@@ -12,8 +12,12 @@ import httpx
 
 from shared.topics import robot_namespace
 
+# Pause after each successful request. Two seconds leaves room within the cloud's
+# 8 s expiry window; request duration also adds to the interval.
 HEARTBEAT_INTERVAL = 2.0
+# Pause after transient failures to avoid a tight retry loop during an outage.
 RETRY_INTERVAL = 2.0
+# Seconds per connect/read/write/pool phase, not a total request deadline.
 REQUEST_TIMEOUT = 2.0
 LOGGER = logging.getLogger(__name__)
 
@@ -41,6 +45,8 @@ def run_agent(robot_id: str, instance_id: UUID, client: httpx.Client) -> None:
         try:
             response = client.post(path, json=payload)
             if registered and response.status_code == 404:
+                # Restart or expiry may remove our record. Re-register with the
+                # same UUID; a heartbeat alone cannot recreate the registration.
                 LOGGER.warning("Registration missing or expired; registering again")
                 registered = False
                 continue
@@ -63,6 +69,7 @@ def run_agent(robot_id: str, instance_id: UUID, client: httpx.Client) -> None:
             time.sleep(HEARTBEAT_INTERVAL)
             continue
 
+        # Log the outage transition once, rather than every failed heartbeat.
         if not unavailable:
             LOGGER.warning(
                 "Cloud connection lost or unavailable (%s); retrying every %.0f s",
@@ -96,6 +103,7 @@ def main() -> None:
     previous_level = httpx_logger.level
     httpx_logger.setLevel(logging.WARNING)
     previous_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
+    # Reconnects keep this identity; only a new agent process gets a new UUID.
     instance_id = uuid4()
     LOGGER.info("Robot agent starting: %s (instance %s)", args.robot_id, instance_id)
     try:
@@ -107,6 +115,7 @@ def main() -> None:
         LOGGER.info("Robot agent stopped")
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 409:
+            # Treat ownership conflicts as fatal to protect the active instance.
             LOGGER.error(
                 "Robot ID %s belongs to another active instance; stopping",
                 args.robot_id,

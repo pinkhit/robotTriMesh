@@ -5,6 +5,7 @@ import sys
 
 import httpx
 
+# Seconds per HTTP phase (connect/read/write/pool) to keep discovery responsive.
 REQUEST_TIMEOUT = 2.0
 
 

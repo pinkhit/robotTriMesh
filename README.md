@@ -127,6 +127,104 @@ and `normal` by default. `--robot-id` selects a robot on all three entry points;
 the Robot also accepts `--sensor-value` (for example, `60` demonstrates `warning`).
 Stop the foreground nodes with Ctrl-C, then `docker compose stop robot cloud user dev`.
 
+## Control plane
+
+The Cloud Service exposes a FastAPI HTTP API through one Uvicorn worker on
+`0.0.0.0:8000`. Compose containers reach it at `http://cloud:8000`; no host port is
+published. Robot Agents register and send heartbeats. The User CLI lists active
+robots. These processes do not start ROS nodes or Players.
+
+From the repository root on the Docker host, build and start the cloud:
+
+```sh
+docker compose build --no-cache dev
+docker compose up -d cloud
+docker compose logs cloud
+```
+
+Run each Agent in a separate terminal and leave both running:
+
+```sh
+docker compose run --rm --no-deps robot python3 -m robot.main --robot-id robot_001 --cloud-url http://cloud:8000
+docker compose run --rm --no-deps robot python3 -m robot.main --robot-id robot_002 --cloud-url http://cloud:8000
+```
+
+In another terminal, discover the registered robots:
+
+```sh
+docker compose run --rm --no-deps user python3 -m user.main --cloud-url http://cloud:8000 list
+```
+
+Both IDs should appear as `online`. An empty registry prints
+`No robots are currently available.` An unavailable cloud, HTTP error, or invalid
+response produces a message on stderr and exit code 1. The CLI makes one request,
+uses two-second connect/read/write/pool timeouts, and closes its HTTP client.
+
+To verify recovery and expiration:
+
+1. Start another Agent with `robot_001` while its owner is running. It should
+   report HTTP 409 and exit with code 1, leaving the original Agent active.
+2. Stop `robot_001` with Ctrl-C. Wait at least eight seconds and run discovery;
+   only `robot_002` should remain. Start `robot_001` again using its command above;
+   its new instance UUID can now register, and discovery should show both IDs.
+3. Leave both Agents running and restart the cloud:
+
+   ```sh
+   docker compose restart cloud
+   ```
+
+   Each Agent should register again with its existing process UUID after its
+   heartbeat receives HTTP 404. Discovery should recover to show both robots.
+
+To shut down, press Ctrl-C in both Agent terminals, then stop the cloud:
+
+```sh
+docker compose stop cloud
+```
+
+The Agents also handle SIGTERM and close their HTTP clients. Stopping an Agent
+sends no unregister request; its record expires on subsequent registry access.
+
+### HTTP API and timing
+
+| Endpoint | Request | Successful response |
+| --- | --- | --- |
+| `GET /health` | None | `{"status":"ok"}` |
+| `POST /robots/register` | `{"robot_id":"robot_001","instance_id":"<UUID>"}` | `{"robot_id":"robot_001","online":true}` |
+| `POST /robots/{robot_id}/heartbeat` | `{"instance_id":"<UUID>"}` | `{"robot_id":"robot_001","online":true}` |
+| `GET /robots` | None | `[{"robot_id":"robot_001","online":true}]` |
+
+Robot IDs follow the shared namespace rules and instance IDs must be valid UUIDs.
+Same-instance registration is idempotent and refreshes last-seen time. Conflicting
+active instances receive HTTP 409. Unknown or expired heartbeats receive HTTP 404;
+invalid requests receive HTTP 422. Listings expose neither instance UUIDs nor
+internal monotonic timestamps.
+
+Each Agent generates one UUID at startup and reuses it across retries. Heartbeat
+requests are separated by two seconds. Request timeouts are two seconds per HTTP
+phase; transient connection failures and HTTP 5xx responses retry after two
+seconds. Successful heartbeats are quiet in Agent logs. HTTP 409 and other
+non-retryable HTTP errors stop the Agent. Restarting an Agent before its previous
+record expires can therefore produce a conflict.
+
+The registry expires a record when its server monotonic age reaches eight seconds.
+Registration and heartbeat check expiration before ownership, and listing removes
+expired entries. Cleanup happens on access, without a monitoring task. Health and
+heartbeat responses indicate HTTP availability and recent contact, not measured
+hardware health.
+
+### Current limitations
+
+- Registry state exists only in memory and is lost when the cloud restarts.
+  Run exactly one Uvicorn worker: multiple workers or replicas would have separate
+  dictionaries. Registry operations run without yielding on that one event loop;
+  arbitrary access from other threads is unsupported.
+- There is no authentication or authorization. Instance UUID ownership checks do
+  not authenticate clients.
+- There is no automatic ROS session orchestration: no robot connection requests,
+  session activation, or Player spawning/lifecycle management. ROS communication
+  is demonstrated separately using the manual node entry points above.
+
 ## Development and tests
 
 The Dockerfile installs pinned dependencies from `requirements.txt` into
@@ -138,15 +236,16 @@ docker compose build dev
 docker compose run --rm --no-deps dev python3 -m pytest
 ```
 
-Inside the Dev Container, run `python3 -m pytest` for unit tests, or
-`python3 -m pytest tests -s` to include the actual-node integration demonstration:
+Default `python3 -m pytest` discovers both `tests/unit` and `tests/integration`
+through `pytest.ini`. Inside the Dev Container, run:
 
 ```sh
-docker compose exec dev bash -c 'source /opt/ros/jazzy/setup.bash && python3 -m pytest tests -q'
+python3 -m pytest -q
 ```
 
-The integration scenario uses real nodes and DDS on an isolated ROS domain with a
-single-threaded executor. It checks telemetry, threshold classification, readiness,
+Add `-s` to display logs. The ROS integration scenario uses real nodes and DDS on
+an isolated ROS domain with a single-threaded executor. It checks telemetry,
+threshold classification, readiness,
 forward/stop acknowledgments, malformed-message rejection, passive User behavior,
 and hardware stopping on destruction. The injected test hardware exposes only the
 protocol's three methods. Unit transport tests require ROS Python packages but

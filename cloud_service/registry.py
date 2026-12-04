@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from time import monotonic
 from uuid import UUID
 
+# Seconds without a successful registration or heartbeat before ownership expires.
+# The window allows missed 2 s heartbeats; expiration does not stop robot hardware.
 EXPIRATION_TIMEOUT = 8.0
 
 
@@ -31,6 +33,8 @@ class RobotRegistry:
     def _get_active(self, robot_id: str, now: float) -> RobotRecord | None:
         """Return an active record, removing it if its last update has expired."""
         record = self._robots.get(robot_id)
+        # Expiry is checked on access, with an inclusive cutoff at exactly 8 s.
+        # Monotonic elapsed time is unaffected by wall-clock corrections.
         if record is not None and now - record.last_seen >= EXPIRATION_TIMEOUT:
             del self._robots[robot_id]
             return None
@@ -50,6 +54,7 @@ class RobotRegistry:
             ValueError: If the active robot ID belongs to a different instance.
         """
         now = monotonic()
+        # Discard expired ownership first so a new process can reclaim the ID.
         existing = self._get_active(robot_id, now)
         if existing is not None and existing.instance_id != instance_id:
             raise ValueError("Robot ID is already registered to a different instance")
@@ -73,6 +78,7 @@ class RobotRegistry:
         """
         now = monotonic()
         existing = self._get_active(robot_id, now)
+        # A heartbeat can renew only an active owner; it never creates a record.
         if existing is None:
             raise KeyError(robot_id)
         if existing.instance_id != instance_id:
@@ -84,6 +90,7 @@ class RobotRegistry:
     def list_robots(self) -> list[dict[str, str | bool]]:
         """Remove expired entries and return public status for active robots."""
         now = monotonic()
+        # Expiration deletes records, so iterate over a snapshot of the keys.
         for robot_id in list(self._robots):
             self._get_active(robot_id, now)
         return [{"robot_id": robot_id, "online": True} for robot_id in self._robots]
