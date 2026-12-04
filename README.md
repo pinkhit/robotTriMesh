@@ -1,12 +1,14 @@
 # Robot Triangle Mesh
 
-A Python 3.12 application connecting a simulated Robot, a cloud-side Player, and
-a User through a ROS 2 publish/subscribe mesh using Fast DDS. Docker provides the
-development and runtime environment.
+A simulated Robot, a cloud-side Player and a User CLI communicate directly through a ROS 2 publish/subscribe mesh. A separate HTTP control plane handles robot discovery, session orchestration and participant lifecycles.
+
+**Stack:** Python 3.12 · ROS 2 Jazzy · Fast DDS · FastAPI · Docker Compose
 
 ## Quick Start
 
-Prerequisites: Docker with Docker Compose v2 and Make. No local ROS or Python installation is required.
+**Prerequisites:** Git, a running Docker Engine or Docker Desktop with Docker Compose v2, and optionally Make. No local Python, ROS, VS Code or physical robot is required.
+
+From the host terminal:
 
 ```bash
 git clone https://github.com/pinkhit/robotTriMesh.git
@@ -15,424 +17,199 @@ make build
 make up
 ```
 
-Start a Robot Agent in a separate terminal:
+Start the Robot Agent in a separate terminal from the repository root:
 
 ```bash
 make robot
 ```
 
-Discover and connect to the robot from another terminal:
+Once the Robot has registered, open another terminal in the repository root:
 
 ```bash
 make list
 make connect
 ```
 
-Once connected, enter `forward`, `stop`, or `disconnect`.
+Wait for `Connected. Commands: forward, stop, disconnect`, then enter `forward`, `stop` or `disconnect`, one command at a time.
 
-To run the automated test suite:
+- `[SENSOR]` and `[PLAYER]` show raw and processed telemetry.
+- `[ROBOT ACK] FORWARD` and `[ROBOT ACK] STOPPED` confirm the corresponding simulated SDK calls returned successfully.
+- Run `make logs` in another terminal to see Player telemetry and `[USER DATA RECEIVED]` notifications, demonstrating the User-to-Player link.
 
-```bash
-make test
+Disconnect the User, stop the Robot Agent with Ctrl-C, then run `make down`.
+
+### Without Make
+
+Run these equivalent Docker Compose commands from the repository root. Keep the Robot and User commands in separate terminals as above.
+
+| Task | Command |
+| --- | --- |
+| Build | `docker compose build dev` |
+| Start Cloud | `docker compose up -d cloud` |
+| Start Robot | `docker compose run --rm --no-deps robot python3 -m robot.main --robot-id robot_001` |
+| Discover | `docker compose run --rm --no-deps user python3 -m user.main list` |
+| Connect | `docker compose run --rm --no-deps user python3 -m user.main connect robot_001` |
+| Cloud / Player logs | `docker compose logs -f cloud` |
+| Run tests | `docker compose run --rm --no-deps dev python3 -m pytest -q` |
+| Shut down | `docker compose down` |
+
+## Architecture
+
+### Data plane: peer-to-peer triangle
+
+```mermaid
+flowchart TD
+    P["Player (Cloud)"]
+    R["Robot"]
+    U["User CLI"]
+    R -->|Sensor| P
+    R -->|Sensor| U
+    P -->|Processed| U
+    U -->|Command| R
+    R <-->|Status| P
+    P <-->|Status| U
+    R <-->|Status| U
 ```
 
-To inspect Cloud Service and Player logs:
+ROS 2 uses Fast DDS for discovery and direct publish/subscribe communication. The Cloud HTTP service does not relay sensor data, processed messages or movement commands.
 
-```bash
-make logs
+### Control plane and session establishment
+
+```mermaid
+sequenceDiagram
+    participant R as Robot Agent
+    participant C as Cloud Service (HTTP)
+    participant P as Player (ROS 2)
+    participant U as User CLI
+    R->>C: Register robot
+    loop Every 2 seconds
+        R->>C: Robot heartbeat
+        C-->>R: Status / session assignment
+    end
+    U->>C: List robots / connect to robot
+    C->>C: Reserve session
+    C->>P: Spawn subprocess
+    P-->>C: Initialization marker
+    C-->>U: Session ID, domain and namespace
+    U->>U: Activate ROS node
+    R->>C: Next heartbeat
+    C-->>R: Session configuration
+    R->>R: Activate ROS node
+    Note over R,U: DDS discovery establishes direct communication
+    R-->>P: Raw sensor data
+    R-->>U: Raw sensor data
+    P-->>U: Processed data
+    U-->>R: Movement command
+    U-->>P: Command status notification
+    R-->>U: Movement acknowledgment
+    Note over R,U: Robot and User continue HTTP heartbeats
+    U->>C: Disconnect session
+    C->>P: Terminate and reap Player
+    C-->>U: HTTP 204
+    R->>C: Next heartbeat
+    C-->>R: No session
+    R->>R: Stop hardware and deactivate ROS
 ```
 
-Disconnect the User and stop the Robot Agent with Ctrl-C before shutting down:
-
-```bash
-make down
-```
-
-## Simulated SDK
-
-`RobotHardware` is a `typing.Protocol` defining `forward`, `stop`, and
-`read_sensor`. Applications accept that interface so a simulator or physical
-adapter can be supplied without changing communication code.
-
-```python
-from robot.simulator import SimulatedJetBot
-
-robot = SimulatedJetBot(sensor_value=25.5)
-try:
-    robot.forward(speed=0.5)
-    print(robot.read_sensor())
-finally:
-    robot.stop()
-```
-
-The simulator starts stopped. Forward speed is normalized to `[0.0, 1.0]`, defaults
-to `1.0`, and zero stops both motors. `stop()` is idempotent. Read-only
-`motor_speed` and `movement` expose state; movement is derived from speed.
-Sensor readings are fixed per instance, defaulting to `25.5` for reproducibility.
-
-Inputs accept finite Python integers and floats, excluding booleans. Unsupported
-types raise `TypeError`; out-of-range or non-finite values, including integers too
-large for a float, raise `ValueError`. Failed commands leave state unchanged.
-The SDK uses only the standard library. Callers must serialize access and call
-`stop()` on shutdown or communication loss; there are no background tasks,
-external resources, or automatic loss detection.
+The Cloud runs a single FastAPI/Uvicorn worker. Player initialization confirms that its local ROS endpoints exist; the User additionally waits for DDS endpoint matches before allowing movement. Robot and User own their ROS contexts and executors independently of their HTTP clients.
 
 ## Communication contracts
 
-`shared/messages.py` defines four Pydantic v2 models without ROS imports:
+Topics are scoped to `/robot/{robot_id}/`. Payloads are validated using Pydantic and serialized as JSON in ROS `std_msgs/msg/String` messages.
 
-| Model | Example JSON |
+| Topic suffix | Publisher | Subscribers | Example payload |
+| --- | --- | --- | --- |
+| `sensor` | Robot | Player, User | `{"state":25.5}` |
+| `command` | User | Robot | `{"command":"forward"}` or `{"command":"stop"}` |
+| `processed` | Player | User | `{"state":25.5,"status":"normal"}` |
+| `status` | Any participant | All participants | `{"source":"robot","movement":"stopped"}` |
+
+The Robot publishes every second. The Player classifies readings below 50 as `normal`, otherwise `warning`. Each movement command also publishes a User status notification, for example `{"source":"user_001","status":"command_sent","command":"forward"}`; actual interactive User IDs are UUID-derived. Player readiness is reported as `{"source":"player","status":"ready"}`.
+
+Telemetry uses best-effort QoS with keep-last depth 1 to favor fresh readings. Commands and status use reliable QoS with depth 10. All topics use volatile durability. DDS delivery acknowledgment is distinct from successful SDK execution; neither proves physical motion.
+
+## Engineering decisions
+
+| Decision | Rationale |
 | --- | --- |
-| `SensorMessage` | `{"state": 25.5}` |
-| `CommandMessage` | `{"command": "forward"}` or `{"command": "stop"}` |
-| `ProcessedMessage` | `{"state": 25.5, "status": "normal"}` |
-| `StatusMessage` (Robot) | `{"source": "robot", "movement": "stopped"}` |
-| `StatusMessage` (Player) | `{"source": "player", "status": "ready"}` |
-| `StatusMessage` (User) | `{"source": "user_001", "status": "command_sent", "command": "stop"}` |
+| Separate HTTP and DDS planes | Centralize orchestration without routing application messages through a central server. |
+| Dynamic Player subprocesses | Start resources on demand and manage their lifecycle without additional infrastructure. |
+| In-memory registries and UUID ownership | Keep session management simple; reject duplicate active registrations and competing controllers. |
+| Registration identity and monotonic leases | Prevent expired registrations from reviving old sessions; avoid wall-clock changes affecting timeouts. |
+| Explicit ROS resource ownership | Create fresh contexts and executors per activation and release them during teardown. |
+| Single-threaded ROS execution | Keep hardware and ROS access on the owning thread; a separate User input thread only queues commands. |
+| Simulated hardware interface | `RobotHardware` defines `forward`, `stop` and `read_sensor`, allowing a physical adapter to replace `SimulatedJetBot` without changing communication code. |
+| Docker Compose | Provide a consistent Linux runtime and an internal network for the three participants. |
 
-Models reject missing required fields, unknown fields, invalid types, numeric
-strings, boolean sensor readings, and non-finite readings. Processed status is
-`normal` or `warning`; classification belongs to the Player. Models are frozen.
+### Failure handling
 
-Status fields must match one of the three producer forms above. `source` is
-required; names `robot` and `player` are reserved, and other nonempty sources name
-Users. Robot `movement` is `forward` or `stopped`. Unused fields default to `None`
-and are omitted by the encoder. These source fields are not authenticated identities.
+Robot and User heartbeats run every two seconds, with eight-second server-side leases. A Cloud cleanup task checks nominally every second for expired leases, expired or replaced Robot registrations, and exited Players.
 
-`shared/topics.py` provides `SENSOR_TOPIC`, `COMMAND_TOPIC`, `PROCESSED_TOPIC`, and
-`STATUS_TOPIC` as relative names for nodes using `robot_namespace("robot_001")`.
-`topic_path("robot_001", SENSOR_TOPIC)` returns `/robot/robot_001/sensor` when an
-absolute path is needed. Do not prepend the namespace twice. Robot IDs are 1–64
-lowercase ASCII letters, digits, or underscores, start with a letter, and contain
-no consecutive or trailing underscores. Namespaces are not a security boundary.
+- Unknown or unavailable robots return HTTP 404; duplicate active registrations and conflicting session requests return HTTP 409.
+- Player startup failure rolls back the session reservation and normally returns HTTP 503.
+- Sessions remain reserved until the Player is stopped and reaped. Failed cleanup retains the reservation for retry; startup and teardown are protected against competing cleanup operations.
+- On session removal or detected communication loss, the Robot deactivates ROS and stops the simulated hardware. The User exits on session failure instead of automatically reconnecting or replaying movement commands.
+- Graceful User shutdown attempts a stop before disconnection. The Cloud terminates Players with SIGTERM, escalating to SIGKILL if necessary, and attempts cleanup of all managed children at shutdown.
 
-`shared/serialization.py` converts models with `encode_message(model)` and
-`decode_message(ros_string, ExpectedModel)`. It uses Pydantic JSON methods and ROS
-`std_msgs.msg.String`. Subscribers catch `pydantic.ValidationError` for malformed
-JSON or invalid payloads. The result has the requested model type.
+### HTTP API
 
-`shared/qos.py` supplies matching publisher/subscriber profiles:
+| Method and endpoint | Purpose |
+| --- | --- |
+| `GET /health` | Cloud liveness |
+| `POST /robots/register` | Register or refresh a Robot instance |
+| `POST /robots/{robot_id}/heartbeat` | Renew registration and receive session assignment |
+| `GET /robots` | List online Robots |
+| `POST /robots/{robot_id}/connect` | Reserve session and start Player |
+| `POST /sessions/{session_id}/heartbeat` | Renew User lease |
+| `DELETE /sessions/{session_id}` | Disconnect and reap Player |
 
-| Profile | Channels | Reliability | History | Depth | Durability |
-| --- | --- | --- | --- | --- | --- |
-| `TELEMETRY_QOS` | sensor, processed | Best effort | Keep last | 1 | Volatile |
-| `RELIABLE_QOS` | command, status | Reliable | Keep last | 10 | Volatile |
+Clients send an instance UUID for registration and session operations; registration also includes the Robot ID. Session configuration contains `session_id`, `robot_id`, `ros_domain_id` and `namespace`. The Cloud URL defaults to `http://cloud:8000` and can be overridden using `CLOUD_URL` or `--cloud-url` (explicit argument takes precedence).
 
-Treat profiles as constants. Telemetry favors recent readings. Reliable DDS
-delivery does not confirm hardware execution; volatile durability does not
-eliminate every stale command.
+## Testing and verification
 
-## Application nodes and manual demonstration
-
-- `robot/node.py`: injects `RobotHardware`, publishes a reading every second,
-  validates commands, calls hardware, and publishes movement acknowledgments.
-- `cloud_service/player.py`: classifies readings below 50 as `normal` and readings
-  at or above 50 as `warning`, then publishes the result and announces readiness.
-- `user/node.py`: logs raw telemetry, processed telemetry, and status. Its
-  `publish_command("forward")` / `publish_command("stop")` method sends a validated
-  command and status notification. It sends no movement commands by default.
-
-Each node accepts an initialized ROS context without initializing or shutting it
-down itself. The runnable entry points own that context and use the default
-single-threaded ROS executor. Robot destruction stops hardware before releasing
-ROS resources. Acknowledgments report successful method calls, not measured
-physical motion. Malformed incoming payloads are logged and ignored. Hardware
-exceptions propagate to the entry point, whose cleanup still attempts to stop it.
-Manual node entry points do not detect communication loss. Player startup readiness is a
-single volatile notification; `publish_ready()` can reannounce it after discovery.
-
-`robot.lifecycle.RobotLifecycle(robot_id, hardware)` provides local session
-activation for the Agent. It creates one `SimulatedJetBot` for its lifetime and
-passes it to the lifecycle. `activate()` creates a fresh ROS
-context, single-threaded executor, and RobotNode; `spin_once(timeout_sec=0.05)`
-processes callbacks. `deactivate()` stops hardware and releases ROS resources,
-including after failed activation, and can be called repeatedly. Use all lifecycle
-and hardware operations on one thread. The spin timeout bounds waiting, not a
-callback's execution.
-
-Build and start the development services:
-
-```sh
-docker compose build dev
-docker compose up -d robot cloud user dev
+```bash
+make test              # All tests
+make test-unit         # Unit tests
+make test-integration  # ROS integration tests
 ```
 
-Run each line in a separate terminal (all default to `robot_001`):
+**Verified on an Intel Mac using Docker:** a fresh clone of commit `8aee630`, rebuilt with `docker compose build --no-cache --pull dev`, completed successfully. All **144 tests passed** in 6.23 seconds, with one non-fatal Starlette/HTTPX deprecation warning. The build took approximately 85 seconds on the test machine.
 
-```sh
-docker compose exec robot bash -c 'source /opt/ros/jazzy/setup.bash && exec python3 -m robot.node'
-docker compose exec cloud bash -c 'source /opt/ros/jazzy/setup.bash && exec python3 -m cloud_service.player'
-docker compose exec user bash -c 'source /opt/ros/jazzy/setup.bash && exec python3 -m user.node'
+Tests cover message validation, hardware simulation, Robot registration and expiry, session ownership, Player startup/termination, cancellation races, automatic cleanup and real ROS 2 communication between nodes. Cross-container development checks also exercised interactive movement, reconnection and participant failure.
+
+### Additional demonstration scenarios
+
+To run a second Robot, open another terminal with `make robot ID=robot_002`. Use `make list` to discover both and `make connect ID=robot_002` to connect to the second Robot independently.
+
+To reproduce abrupt User loss, start a named User container instead of `make connect`:
+
+```bash
+docker compose run --name mesh-user-check --rm --no-deps user python3 -m user.main connect robot_001
 ```
 
-In a fourth terminal, explicitly send each command once:
+After connection, run `docker kill --signal KILL mesh-user-check` from another terminal. The Cloud should reclaim the session after the User lease expires and cleanup runs, and the Robot should stop. Use `make logs` to observe cleanup and `make connect` to reconnect without restarting the Robot.
 
-```sh
-docker compose exec dev bash -c 'source /opt/ros/jazzy/setup.bash && python3 -m user.node --user-id operator --command forward'
-docker compose exec dev bash -c 'source /opt/ros/jazzy/setup.bash && python3 -m user.node --user-id operator --command stop'
+## Repository layout
+
+```text
+cloud_service/  HTTP API, registries, Player and process management
+robot/          Robot Agent, ROS node, hardware interface and simulator
+user/           Discovery and interactive CLI, session connection, ROS node
+shared/         Message schemas, topics, QoS and session configuration
+tests/          Unit and ROS integration tests
+Dockerfile      ROS 2 and Python runtime
+compose.yaml    Container configuration and networking
+Makefile        Optional build, demo and test shortcuts
+.devcontainer/  Optional VS Code development environment
 ```
 
-The one-command mode waits up to 10 seconds for a command subscriber and up to
-5 seconds per publisher for DDS acknowledgment, then exits. Check the Robot and
-monitor logs for `movement="forward"` and `movement="stopped"` acknowledgments;
-Player logs also show the User notifications. Sensor/processed values are `25.5`
-and `normal` by default. `--robot-id` selects a robot on all three entry points;
-the Robot also accepts `--sensor-value` (for example, `60` demonstrates `warning`).
-Stop the foreground nodes with Ctrl-C, then `docker compose stop robot cloud user dev`.
+## Assumptions and limitations
 
-## Control plane
-
-The Cloud Service exposes a FastAPI HTTP API through one Uvicorn worker on
-`0.0.0.0:8000`. Compose containers reach it at `http://cloud:8000`; no host port is
-published. Robot Agents register and send heartbeats. The User CLI lists active
-robots. A User connection starts a Player; the Robot Agent activates RobotNode
-when its next heartbeat returns that session.
-
-Both CLIs resolve the cloud URL from `--cloud-url`, then `CLOUD_URL`, then
-`http://cloud:8000`. Existing explicit arguments remain supported. Inside Docker:
-
-```sh
-python3 -m user.main list
-python3 -m user.main connect robot_001
-python3 -m robot.main --robot-id robot_001
-```
-
-From the repository root on the Docker host, build and start the cloud:
-
-```sh
-docker compose build --no-cache dev
-docker compose up -d cloud
-docker compose logs cloud
-```
-
-Run each Agent in a separate terminal and leave both running:
-
-```sh
-docker compose run --rm --no-deps robot python3 -m robot.main --robot-id robot_001
-docker compose run --rm --no-deps robot python3 -m robot.main --robot-id robot_002
-```
-
-In another terminal, discover the registered robots:
-
-```sh
-docker compose run --rm --no-deps user python3 -m user.main list
-```
-
-Both IDs should appear as `online`. An empty registry prints
-`No robots are currently available.` An unavailable cloud, HTTP error, or invalid
-response produces a message on stderr and exit code 1. Discovery makes one request,
-uses two-second connect/read/write/pool timeouts, and closes its HTTP client.
-
-To control one robot, run in another terminal:
-
-```sh
-docker compose run --rm --no-deps user python3 -m user.main connect robot_001
-```
-
-Wait for `Connected. Commands: forward, stop, disconnect`, then enter commands one
-per line. Movement entered before DDS discovery is rejected. Raw/processed data
-and status continue to be logged, and two-second heartbeats keep the User lease
-alive while the terminal is idle. `disconnect`, EOF (Ctrl-D), Ctrl-C, and SIGTERM
-attempt a stop before cleanup. Stop delivery waits at most one second for DDS
-acknowledgment, which does not prove hardware execution.
-The CLI labels this automatic command `Sending safety stop before disconnect.`
-
-Interactive output retains every received JSON payload with short labels:
-`[SENSOR]`, `[PLAYER]`, `[USER STATUS]`, and `[PLAYER STATUS]`. Look for
-`[ROBOT ACK] FORWARD` or `[ROBOT ACK] STOPPED` to confirm the Robot's SDK call
-returned; `[COMMAND SENT]` alone confirms publication. The fixed sensor reading
-`25.5` does not indicate movement. The CLI shortens ROS log prefixes by default;
-an explicit `RCUTILS_CONSOLE_OUTPUT_FORMAT` is respected.
-
-For the assignment's triangle demonstration, also run
-`docker compose logs -f cloud` in a separate terminal. Each movement command publishes User data on the
-status topic: the CLI shows `[USER DATA SENT]` and Player logs
-`[USER DATA RECEIVED]` with that payload. Player also logs received sensor data
-and processed publications. The topics are independent, so receipt ordering
-across command and status channels is not guaranteed.
-
-Initial connection timeouts retry once with the same UUID. Ownership conflicts
-are not retried. Discovery must match command, sensor, and processed endpoints
-within ten seconds while heartbeats continue; matching does not prove ongoing
-hardware health. Session/communication failure exits without reconnecting or
-replaying queued commands. Local ROS and HTTP cleanup are attempted even if remote
-deletion fails; the cloud automatically cleans up abandoned sessions.
-
-To verify recovery and expiration:
-
-1. Start another Agent with `robot_001` while its owner is running. It should
-   report HTTP 409 and exit with code 1, leaving the original Agent active.
-2. Stop `robot_001` with Ctrl-C. Wait at least eight seconds and run discovery;
-   only `robot_002` should remain. Start `robot_001` again using its command above;
-   its new instance UUID can now register, and discovery should show both IDs.
-3. Leave both Agents running and restart the cloud:
-
-   ```sh
-   docker compose restart cloud
-   ```
-
-   Each Agent should register again with its existing process UUID after its
-   heartbeat receives HTTP 404. Discovery should recover to show both robots.
-4. To check abandoned-session cleanup, add `--name mesh-user-check` immediately
-   after `docker compose run` in the User connect command. Once connected, run
-   `docker kill --signal KILL mesh-user-check` from another terminal. This skips
-   graceful disconnection. Within roughly eight seconds of its last heartbeat
-   plus the next cleanup pass, cloud logs should report `User lease expired`,
-   the Player should exit, and the Robot should log hardware stopping and session
-   removal. A fresh User connection should succeed without restarting the Agent.
-
-To shut down, press Ctrl-C in both Agent terminals, then stop the cloud:
-
-```sh
-docker compose stop cloud
-```
-
-The Agents also handle SIGTERM and close their HTTP clients. Stopping an Agent
-sends no unregister request; its record expires on registry access or the next
-cleanup pass after eight seconds without renewal.
-
-### HTTP API and timing
-
-| Endpoint | Request | Successful response |
-| --- | --- | --- |
-| `GET /health` | None | `{"status":"ok"}` |
-| `POST /robots/register` | `{"robot_id":"robot_001","instance_id":"<UUID>"}` | `{"robot_id":"robot_001","online":true}` |
-| `POST /robots/{robot_id}/heartbeat` | `{"instance_id":"<UUID>"}` | `{"robot_id":"robot_001","online":true,"session":null}` |
-| `GET /robots` | None | `[{"robot_id":"robot_001","online":true}]` |
-| `POST /robots/{robot_id}/connect` | `{"instance_id":"<User UUID>"}` | Session configuration below |
-| `POST /sessions/{session_id}/heartbeat` | `{"instance_id":"<User UUID>"}` | Session configuration below |
-| `DELETE /sessions/{session_id}` | `{"instance_id":"<User UUID>"}` | HTTP 204 after Player cleanup |
-
-Robot IDs follow the shared namespace rules and instance IDs must be valid UUIDs.
-Same-instance registration is idempotent and refreshes last-seen time. Conflicting
-active instances receive HTTP 409. Unknown or expired heartbeats receive HTTP 404;
-invalid requests receive HTTP 422. Listings expose neither instance UUIDs nor
-internal monotonic timestamps.
-
-Each Agent generates one UUID at startup and reuses it across retries. Heartbeat
-requests are separated by two seconds. Request timeouts are two seconds per HTTP
-phase; transient connection failures and HTTP 5xx responses retry after two
-seconds. Successful heartbeats are quiet in Agent logs. HTTP 409 and other
-non-retryable HTTP errors stop the Agent. Restarting an Agent before its previous
-record expires can therefore produce a conflict.
-
-Monotonic deadlines schedule requests while the same thread processes ROS work
-with `spin_once()` waits of at most 50 ms. Inactive Agents sleep until the next
-request. Synchronous HTTP requests can delay ROS callbacks and communication-loss
-detection; timeouts apply per HTTP phase, and callbacks can also block. There are
-no hard real-time guarantees. Invalid configuration, session removal, registration
-loss, and communication failures deactivate ROS and stop hardware. Resuming needs
-a valid current assignment; previous movement commands are never replayed locally.
-ROS initialization, callback, and cleanup failures are fatal rather than network
-retries, with deactivation attempted on exit.
-
-The registry expires a record when its server monotonic age reaches eight seconds.
-Registration and heartbeat check expiration before ownership, and listing removes
-expired entries. The cloud cleanup task also prunes expired registrations. Health and
-heartbeat responses indicate HTTP availability and recent contact, not measured
-hardware health.
-
-### Sessions
-
-`shared.session.SessionConfiguration` defines the Robot/User response contract
-and validates the selected robot, namespace, and local ROS domain.
-
-A successful connection returns the existing ROS configuration:
-
-```json
-{"session_id":"<UUID>","robot_id":"robot_001","ros_domain_id":42,"namespace":"/robot/robot_001"}
-```
-
-The domain uses `ROS_DOMAIN_ID` (42 in Compose, otherwise 0). Robot heartbeats
-include this configuration only after Player initialization and while the User
-lease is active. The stdout initialization marker confirms local ROS endpoints,
-not DDS discovery; normal Player logs use stderr. Startup allows five seconds.
-
-One User and Player are reserved per robot before asynchronous startup. Pending
-startup/shutdown or a conflicting User returns HTTP 409; ready same-User retries
-reuse the session. Unavailable or changed registrations return HTTP 404; Player
-startup failure/timeout returns HTTP 503 after cleanup. Sessions bind to a distinct
-registration identity, so even same-process re-registration after expiry cannot
-revive an old session.
-
-User heartbeats renew an eight-second monotonic lease and require the owning
-instance UUID: mismatches return HTTP 409, unknown/expired sessions HTTP 404.
-Deletion also requires the owner, including after expiry. It stops and reaps the
-Player before releasing the reservation: SIGTERM gets three seconds, followed
-by SIGKILL and another three seconds if needed. Request cancellation waits for
-cleanup; cleanup failure retains the hidden reservation and process handle.
-
-A lifespan-owned cleanup task checks every second for expired User leases,
-expired/replaced Robot registrations, and exited Players. It hides invalid
-assignments, stops/reaps their Players, and releases their sessions. User
-heartbeats return HTTP 404 and Robot heartbeats return `session: null` for known
-Player exits even before the next sweep; the Robot then deactivates and stops
-hardware. Player processes are not automatically restarted: reconnect explicitly.
-
-Startup and shutdown mark a reservation busy so cleanup cannot interrupt them.
-A failed stop retains the hidden reservation and process handle and is retried
-on later passes; one failure does not skip other sessions. Cleanup rechecks each
-snapshot entry after earlier waits so it cannot stop a replacement session.
-The task is cancelled and awaited before shutdown closes the PlayerManager.
-The one-second interval is nominal: slow process stops or queued lifecycle work
-can delay reclamation. A new connect can also reclaim an obsolete session before
-the sweep. State checks run on the same event loop as requests without threads.
-
-`user.connection.UserConnection(robot_id, client)` provides `connect()`,
-`heartbeat()`, and `disconnect()` without scheduling them. Keep the same object
-across retries to retain its User UUID. The caller owns the HTTPX client and must
-disconnect in `finally`, including after a returned configuration fails local
-validation. Connect/disconnect use 15/10-second timeouts per HTTP phase to allow
-Player initialization/termination; heartbeats use two seconds.
-
-`user.lifecycle.UserLifecycle(robot_id, connection.instance_id)` owns a separate
-ROS context, single-threaded executor, and passive UserNode with a UUID-derived
-name. `activate()` returns the node; use bounded `spin_once()` calls and release it
-with `deactivate()` in `finally`, all on one thread. The interactive CLI composes
-these helpers; its one input thread only reads and queues lines. All HTTP, ROS,
-command publication, and cleanup stay on the main thread.
-
-### Current limitations
-
-- Registry state exists only in memory and is lost when the cloud restarts.
-  Run exactly one Uvicorn worker: multiple workers or replicas would have separate
-  dictionaries. Registry operations run without yielding on that one event loop;
-  arbitrary access from other threads is unsupported.
-- There is no authentication or authorization. Instance UUID ownership checks do
-  not authenticate clients.
-- ROS commands currently carry no session identity. Discovery matches endpoints
-  in robot-specific topics, not authenticated session participants; namespaces
-  do not isolate successive sessions or provide access control. Synchronous HTTP
-  requests and blocking callbacks can delay renewal, ROS work, and failure detection.
-- Cleanup detects process exit, not a hung or unhealthy Player that is still
-  running. Persistent OS-level stop failures keep the reservation occupied and
-  are logged/retried. Cloud shutdown attempts all managed children even if one
-  fails. User instance checks, including deletion, are ownership checks, not security.
-
-## Development and tests
-
-The Dockerfile installs pinned dependencies from `requirements.txt` into
-`/opt/robot-mesh-venv`, using `--system-site-packages` to access ROS and pytest.
-The Dev Container selects this interpreter. Rebuild after dependency changes.
-
-```sh
-docker compose build dev
-docker compose run --rm --no-deps dev python3 -m pytest
-```
-
-Default `python3 -m pytest` discovers both `tests/unit` and `tests/integration`
-through `pytest.ini`. Inside the Dev Container, run:
-
-```sh
-python3 -m pytest -q
-```
-
-Add `-s` to display logs. The ROS integration scenario uses real nodes and DDS on
-an isolated ROS domain with a single-threaded executor. It checks telemetry,
-threshold classification, readiness,
-forward/stop acknowledgments, malformed-message rejection, passive User behavior,
-and hardware stopping on destruction. The injected test hardware exposes only the
-protocol's three methods. Unit transport and Agent tests require ROS Python packages but
-create no context or nodes. Simulator, message, and topic tests also run without
-ROS when pytest and Pydantic are installed.
-No repository lint or formatter command is configured.
+- The detailed functional requirement takes precedence over the overview: Player is spawned when a User connects to a registered Robot, rather than immediately on Robot registration.
+- The requested pub/sub servers are interpreted as ROS 2 DDS participants; discovery uses a shared domain and robot-specific topic namespaces rather than explicit broker addresses.
+- The demonstration targets a single computer with separate Linux containers. Other host platforms and multi-machine networking have not been independently verified.
+- Multiple robot IDs are supported, with one controlling User and one Player per active Robot session. Registry state is in memory; running multiple Cloud workers or replicas is not supported.
+- HTTP and DDS are unauthenticated and unencrypted. Instance UUIDs and namespaces are not security boundaries, and DDS topics do not isolate successive sessions. Use only in a trusted demonstration environment.
+- Synchronous HTTP and blocking callbacks can delay ROS processing and failure detection. Cleanup intervals are nominal; a hung but running Player is not detected. This is not a hard real-time or safety-certified system.
+- Best-effort telemetry may be dropped; command acknowledgment confirms the simulated SDK call, not measured physical movement.
+- No dedicated latency benchmark is included; build and test durations above are not message latency measurements.
