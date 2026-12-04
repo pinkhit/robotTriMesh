@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from time import monotonic
 from uuid import UUID
 
+EXPIRATION_TIMEOUT = 8.0
+
 
 @dataclass(frozen=True)
 class RobotRecord:
@@ -15,7 +17,7 @@ class RobotRecord:
 
 
 class RobotRegistry:
-    """Store one instance per robot ID for the lifetime of the server process.
+    """Store one active instance per robot ID, expiring after eight seconds.
 
     Call methods directly from async handlers on a single event loop. They do
     not yield, so checking ownership and updating a record cannot interleave
@@ -25,6 +27,14 @@ class RobotRegistry:
     def __init__(self) -> None:
         """Start with an empty registry."""
         self._robots: dict[str, RobotRecord] = {}
+
+    def _get_active(self, robot_id: str, now: float) -> RobotRecord | None:
+        """Return an active record, removing it if its last update has expired."""
+        record = self._robots.get(robot_id)
+        if record is not None and now - record.last_seen >= EXPIRATION_TIMEOUT:
+            del self._robots[robot_id]
+            return None
+        return record
 
     def register(self, robot_id: str, instance_id: UUID) -> RobotRecord:
         """Register validated identifiers or refresh the same instance's last_seen.
@@ -37,15 +47,43 @@ class RobotRegistry:
             The stored registration, including its server-generated timestamp.
 
         Raises:
-            ValueError: If the robot ID belongs to a different instance.
+            ValueError: If the active robot ID belongs to a different instance.
         """
-        existing = self._robots.get(robot_id)
+        now = monotonic()
+        existing = self._get_active(robot_id, now)
         if existing is not None and existing.instance_id != instance_id:
             raise ValueError("Robot ID is already registered to a different instance")
-        record = RobotRecord(robot_id, instance_id, monotonic())
+        record = RobotRecord(robot_id, instance_id, now)
+        self._robots[robot_id] = record
+        return record
+
+    def heartbeat(self, robot_id: str, instance_id: UUID) -> RobotRecord:
+        """Refresh an active registration belonging to the supplied instance.
+
+        Args:
+            robot_id: Validated robot identifier.
+            instance_id: UUID of the registered robot process.
+
+        Returns:
+            The record with its refreshed server monotonic timestamp.
+
+        Raises:
+            KeyError: If the registration is unknown or expired.
+            ValueError: If an active registration belongs to another instance.
+        """
+        now = monotonic()
+        existing = self._get_active(robot_id, now)
+        if existing is None:
+            raise KeyError(robot_id)
+        if existing.instance_id != instance_id:
+            raise ValueError("Robot ID is registered to a different instance")
+        record = RobotRecord(robot_id, instance_id, now)
         self._robots[robot_id] = record
         return record
 
     def list_robots(self) -> list[dict[str, str | bool]]:
-        """Return public robot status; entries stay online without expiration."""
+        """Remove expired entries and return public status for active robots."""
+        now = monotonic()
+        for robot_id in list(self._robots):
+            self._get_active(robot_id, now)
         return [{"robot_id": robot_id, "online": True} for robot_id in self._robots]
