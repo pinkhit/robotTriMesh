@@ -10,10 +10,10 @@ from typing import NoReturn
 from uuid import UUID, uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
 
 from robot.lifecycle import RobotLifecycle
 from robot.simulator import SimulatedJetBot
+from shared.session import SessionConfiguration
 from shared.topics import robot_namespace
 
 # Schedule after each successful request, leaving room within the cloud's
@@ -26,17 +26,6 @@ REQUEST_TIMEOUT = 2.0
 # Maximum wait for ROS work before checking the next HTTP deadline.
 SPIN_INTERVAL = 0.05
 LOGGER = logging.getLogger(__name__)
-
-
-class SessionConfiguration(BaseModel):
-    """Cloud assignment validated before local ROS session activation."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    session_id: UUID
-    robot_id: str
-    ros_domain_id: int = Field(strict=True, ge=0)
-    namespace: str
 
 
 def _update_session(
@@ -72,7 +61,7 @@ def run_agent(robot_id: str, instance_id: UUID, client: httpx.Client) -> None:
         ValueError: If the local robot ID or ROS_DOMAIN_ID is invalid.
         Exception: ROS lifecycle and callback failures propagate after cleanup.
     """
-    namespace = robot_namespace(robot_id)
+    robot_namespace(robot_id)
     domain_id = int(os.environ.get("ROS_DOMAIN_ID", "0"))
     lifecycle = RobotLifecycle(robot_id, SimulatedJetBot())
     session_id: UUID | None = None
@@ -108,12 +97,7 @@ def run_agent(robot_id: str, instance_id: UUID, client: httpx.Client) -> None:
                         assignment = response.json()["session"]
                         if assignment is not None:
                             configuration = SessionConfiguration.model_validate(assignment)
-                            if (
-                                configuration.robot_id != robot_id
-                                or configuration.namespace != namespace
-                                or configuration.ros_domain_id != domain_id
-                            ):
-                                raise ValueError("Session does not match local robot/ROS settings")
+                            configuration.validate_for(robot_id, domain_id)
                             assigned_id = configuration.session_id
             except httpx.HTTPStatusError as exc:
                 if not exc.response.is_server_error:

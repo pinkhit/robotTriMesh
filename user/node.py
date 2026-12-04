@@ -51,18 +51,24 @@ class UserNode(Node):
             raise ValueError("user_id cannot be robot or player")
         super().__init__(user_id, namespace=robot_namespace(robot_id), context=context)
         self.user_id = user_id
-        self.command_pub = self.create_publisher(String, COMMAND_TOPIC, RELIABLE_QOS)
-        self.status_pub = self.create_publisher(String, STATUS_TOPIC, RELIABLE_QOS)
-        self.sensor_sub = self.create_subscription(
-            String, SENSOR_TOPIC, self.on_sensor, TELEMETRY_QOS
-        )
-        self.processed_sub = self.create_subscription(
-            String, PROCESSED_TOPIC, self.on_processed, TELEMETRY_QOS
-        )
-        self.status_sub = self.create_subscription(
-            String, STATUS_TOPIC, self.on_status, RELIABLE_QOS
-        )
-        self.get_logger().info("User monitoring; no automatic movement commands")
+        try:
+            self.command_pub = self.create_publisher(String, COMMAND_TOPIC, RELIABLE_QOS)
+            self.status_pub = self.create_publisher(String, STATUS_TOPIC, RELIABLE_QOS)
+            self.sensor_sub = self.create_subscription(
+                String, SENSOR_TOPIC, self.on_sensor, TELEMETRY_QOS
+            )
+            self.processed_sub = self.create_subscription(
+                String, PROCESSED_TOPIC, self.on_processed, TELEMETRY_QOS
+            )
+            self.status_sub = self.create_subscription(
+                String, STATUS_TOPIC, self.on_status, RELIABLE_QOS
+            )
+            self.get_logger().info("User monitoring; no automatic movement commands")
+        except BaseException:
+            # The caller never receives a failed constructor's node, and Context
+            # shutdown alone does not destroy its already-created endpoints.
+            self.destroy_node()
+            raise
 
     def publish_command(self, command: str) -> None:
         """Publish a validated command and its notification.
