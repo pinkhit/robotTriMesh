@@ -1,6 +1,8 @@
 """Player ROS node for classifying robot telemetry."""
 
 import argparse
+import os
+import sys
 
 import rclpy
 from pydantic import ValidationError
@@ -9,6 +11,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from std_msgs.msg import String
 
+from cloud_service.player_manager import READY_MARKER
 from shared.messages import ProcessedMessage, SensorMessage, StatusMessage
 from shared.qos import RELIABLE_QOS, TELEMETRY_QOS
 from shared.serialization import decode_message, encode_message
@@ -76,11 +79,22 @@ def main() -> None:
     """Run a Player until interrupted."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--robot-id", default="robot_001")
+    parser.add_argument(
+        "--notify-ready", action="store_true",
+        help="Emit a one-time initialization marker for a parent PlayerManager",
+    )
     args = parser.parse_args()
+    if args.notify_ready:
+        os.environ["RCUTILS_LOGGING_USE_STDOUT"] = "0"
     rclpy.init(args=[])
     node = None
     try:
         node = PlayerNode(args.robot_id)
+        if args.notify_ready:
+            # This channel confirms endpoint construction, not DDS discovery.
+            # Close it after the marker; all continuing ROS logging uses stderr.
+            print(READY_MARKER, flush=True)
+            sys.stdout.close()
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
