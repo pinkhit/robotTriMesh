@@ -1,0 +1,28 @@
+{
+    "name": "Robot Mesh ROS 2 Development",
+    "dockerComposeFile": "../compose.yaml",
+    "service": "dev",
+    "runServices": [
+        "dev",
+        "cloud",
+        "robot",
+        "user"
+    ],
+    "workspaceFolder": "/workspace",
+    "shutdownAction": "stopCompose",
+    "overrideCommand": false,
+
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "ms-python.python",
+                "ms-python.vscode-pylance",
+                "charliermarsh.ruff"
+            ],
+            "settings": {
+                "python.defaultInterpreterPath": "/usr/bin/python3",
+                "terminal.integrated.defaultProfile.linux": "bash"
+            }
+        }
+    }
+}
