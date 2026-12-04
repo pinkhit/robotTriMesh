@@ -1,4 +1,4 @@
-"""Compatible QoS profiles reused from the communication experiments.
+"""QoS profiles for telemetry, movement commands, and participant status.
 
 Depth-one best-effort telemetry favors current readings over queued history.
 Reliable commands and status trade retransmission overhead for delivery, but

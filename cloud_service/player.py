@@ -46,7 +46,7 @@ class PlayerNode(Node):
         self.get_logger().info("Player ready")
 
     def on_sensor(self, message: String) -> None:
-        """Validate a reading and publish the experimental threshold classification."""
+        """Validate a reading and publish its normal or warning classification."""
         try:
             payload = decode_message(message, SensorMessage)
         except ValidationError as exc:
