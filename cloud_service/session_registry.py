@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 from cloud_service.registry import RobotRecord
 
 # Seconds since connection or a successful User heartbeat before its lease ends.
-# Expiration hides the assignment; automatic Player cleanup belongs to M3E.
+# Expiration immediately hides the assignment; the cloud cleanup task reaps Player.
 USER_LEASE_TIMEOUT = 8.0
 
 
@@ -24,6 +24,9 @@ class SessionRecord:
     # True only after local Player initialization and the registration recheck.
     # It does not assert DDS discovery or ongoing Player health; cleanup clears it.
     ready: bool = False
+    # An in-flight start/stop exclusively owns this session's Player.
+    # Failed cleanup clears busy but leaves ready false, allowing a later retry.
+    busy: bool = True
 
     def is_active(self) -> bool:
         """Return whether initialization finished and the User lease is current."""
@@ -31,7 +34,7 @@ class SessionRecord:
         return self.ready and monotonic() - self.last_seen < USER_LEASE_TIMEOUT
 
     def matches_registration(self, robot: RobotRecord | None) -> bool:
-        """Check uninterrupted registration; M3E cleanup must check this too."""
+        """Check uninterrupted registration, including same-process re-registration."""
         return robot is not None and self.robot_registration_id == robot.registration_id
 
 
@@ -59,6 +62,10 @@ class SessionRegistry:
         session_id = self._robots.get(robot_id)
         return self._sessions[session_id] if session_id is not None else None
 
+    def records(self) -> list[SessionRecord]:
+        """Return a snapshot for cleanup, which may yield while stopping children."""
+        return list(self._sessions.values())
+
     def reserve(self, robot: RobotRecord, user_instance_id: UUID) -> SessionRecord:
         """Reserve a robot before startup; reject any existing reservation."""
         if robot.robot_id in self._robots:
@@ -75,6 +82,7 @@ class SessionRegistry:
         """Start the User lease only after Player and registration checks succeed."""
         session.last_seen = monotonic()
         session.ready = True
+        session.busy = False
 
     def heartbeat(self, session_id: UUID, user_instance_id: UUID) -> SessionRecord:
         """Renew a ready, unexpired session only for its owning User instance.

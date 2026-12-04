@@ -34,9 +34,12 @@ def clock(monkeypatch):
 @pytest.fixture
 def players(monkeypatch, clock):
     players = Mock(spec=PlayerManager)
+    players.is_running.return_value = True
     monkeypatch.setattr(main, "PlayerManager", lambda: players)
     monkeypatch.setattr(main, "registry", RobotRegistry())
     monkeypatch.setenv("ROS_DOMAIN_ID", "42")
+    # Drive reconciliation explicitly on the server loop; no wall-clock sleeps.
+    monkeypatch.setattr(main, "CLEANUP_INTERVAL", 3600.0)
     return players
 
 
@@ -210,6 +213,8 @@ def test_startup_reservation_and_cancellation(players, cancel):
                     assert (await client.post(CONNECT, json=user)).status_code == 409
                 heartbeat = await client.post(ROBOT_HEARTBEAT, json=ROBOT_OWNER)
                 assert heartbeat.json()["session"] is None
+                await asyncio.wait_for(main.cleanup_sessions(), timeout=2.0)
+                players.stop.assert_not_awaited()
             finally:
                 if cancel:
                     pending.cancel()
@@ -251,6 +256,7 @@ def test_disconnect_reservation_and_cancellation(players, cancel):
                 assert (await client.request("DELETE", path, json=USER)).status_code == 409
                 heartbeat = await client.post(ROBOT_HEARTBEAT, json=ROBOT_OWNER)
                 assert heartbeat.json()["session"] is None
+                await asyncio.wait_for(main.cleanup_sessions(), timeout=2.0)
             finally:
                 finish.set()
                 await asyncio.gather(pending, return_exceptions=True)
@@ -266,3 +272,112 @@ def test_lifespan_closes_players(players):
         client.post("/robots/register", json=ROBOT)
         assert client.post(CONNECT, json=USER).status_code == 200
     players.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("cause", ["user", "robot", "player"])
+def test_cleanup_reaps_invalid_sessions_and_allows_reconnection(
+    client, players, session, clock, cause
+):
+    path = f"/sessions/{session['session_id']}/heartbeat"
+    if cause == "player":
+        players.is_running.return_value = False
+    else:
+        clock.return_value = 17.0
+        if cause == "robot":
+            assert client.post(path, json=USER).status_code == 200
+        else:
+            client.post(ROBOT_HEARTBEAT, json=ROBOT_OWNER)
+        clock.return_value = 18.0
+    if cause != "robot":
+        assert client.post(ROBOT_HEARTBEAT, json=ROBOT_OWNER).json()["session"] is None
+    assert client.post(path, json=USER).status_code == 404
+    client.portal.call(main.cleanup_sessions)
+    players.stop.assert_awaited_once_with(ROBOT_ID)
+    assert main.app.state.sessions.for_robot(ROBOT_ID) is None
+    players.is_running.return_value = True
+    client.post("/robots/register", json=ROBOT)
+    replacement = client.post(CONNECT, json=OTHER_USER)
+    assert replacement.status_code == 200
+    assert replacement.json()["session_id"] != session["session_id"]
+
+
+def test_failed_cleanup_retains_slot_retries_and_does_not_skip_other_sessions(
+    client, players, session, clock
+):
+    client.post("/robots/register", json={"robot_id": "robot_002", **ROBOT_OWNER})
+    second = client.post("/robots/robot_002/connect", json=OTHER_USER).json()
+    clock.return_value = 18.0
+    players.stop.side_effect = [TimeoutError("not reaped"), None]
+    client.portal.call(main.cleanup_sessions)
+    retained = main.app.state.sessions.get(UUID(session["session_id"]))
+    assert retained is main.app.state.sessions.for_robot(ROBOT_ID)
+    assert not retained.ready and not retained.busy
+    assert main.app.state.sessions.get(UUID(second["session_id"])) is None
+    players.stop.side_effect = None
+    client.portal.call(main.cleanup_sessions)
+    assert main.app.state.sessions.for_robot(ROBOT_ID) is None
+    assert players.stop.await_count == 3
+
+
+def test_lifespan_cancellation_during_failed_cleanup_still_closes_players(players, monkeypatch):
+    async def scenario():
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def stop(robot_id):
+            entered.set()
+            await finish.wait()
+            raise TimeoutError("cleanup failed during shutdown")
+
+        players.stop.side_effect = stop
+        monkeypatch.setattr(main, "CLEANUP_INTERVAL", 0.0)
+        async with main.app.router.lifespan_context(main.app):
+            robot = main.registry.register(ROBOT_ID, UUID(ROBOT_INSTANCE))
+            reservation = main.app.state.sessions.reserve(robot, UUID(USER_INSTANCE))
+            main.app.state.sessions.activate(reservation)
+            players.is_running.return_value = False
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            # Resume stop only after lifespan has cancelled its cleanup task.
+            asyncio.get_running_loop().call_soon(finish.set)
+        players.close.assert_awaited_once()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=3.0))
+
+
+def test_cleanup_snapshot_does_not_stop_a_replacement_session(players, clock):
+    async def scenario():
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def stop(robot_id):
+            if robot_id == ROBOT_ID:
+                entered.set()
+                await finish.wait()
+
+        players.stop.side_effect = stop
+        async with async_client() as client:
+            await client.post(CONNECT, json=USER)
+            await client.post("/robots/register", json={"robot_id": "robot_002", **ROBOT_OWNER})
+            old = (await client.post("/robots/robot_002/connect", json=USER)).json()
+            clock.return_value = 17.0
+            main.registry.heartbeat(ROBOT_ID, UUID(ROBOT_INSTANCE))
+            main.registry.heartbeat("robot_002", UUID(ROBOT_INSTANCE))
+            clock.return_value = 18.0
+            cleaning = asyncio.create_task(main.cleanup_sessions())
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2.0)
+                assert (await client.request(
+                    "DELETE", f"/sessions/{old['session_id']}", json=USER
+                )).status_code == 204
+                replacement = (await client.post(
+                    "/robots/robot_002/connect", json=OTHER_USER
+                )).json()
+            finally:
+                finish.set()
+                await cleaning
+            assert (await client.post(
+                f"/sessions/{replacement['session_id']}/heartbeat", json=OTHER_USER
+            )).status_code == 200
+            assert [entry.args[0] for entry in players.stop.await_args_list] == [
+                ROBOT_ID, "robot_002"
+            ]
+
+    asyncio.run(scenario())

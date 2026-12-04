@@ -101,13 +101,27 @@ class PlayerManager:
                 await self._terminate(process)
                 del self._processes[robot_id]
 
+    def is_running(self, robot_id: str) -> bool:
+        """Report child liveness without restarting it or releasing its handle."""
+        process = self._processes.get(robot_id)
+        return process is not None and process.returncode is None
+
     async def close(self) -> None:
         """Reject new starts and terminate/reap all owned Players."""
         async with self._lock:
             self._closed = True
+            failure = None
             for robot_id, process in list(self._processes.items()):
-                await self._terminate(process)
-                del self._processes[robot_id]
+                try:
+                    await self._terminate(process)
+                except Exception as exc:
+                    # One failed stop must not prevent attempts for other children.
+                    if failure is None:
+                        failure = exc
+                else:
+                    del self._processes[robot_id]
+            if failure is not None:
+                raise failure
 
     async def _terminate(self, process: asyncio.subprocess.Process) -> None:
         """Allow graceful SIGTERM cleanup, then escalate to SIGKILL if needed."""

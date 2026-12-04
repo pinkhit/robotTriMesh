@@ -15,7 +15,11 @@ from cloud_service.registry import RobotRegistry
 from cloud_service.session_registry import SessionRecord, SessionRegistry
 from shared.topics import robot_namespace
 
-LOGGER = logging.getLogger(__name__)
+# Reuse the server's configured handler so cleanup reasons appear in Compose logs.
+LOGGER = logging.getLogger("uvicorn.error")
+# Seconds between reconciliation passes. This bounds detection delay when idle;
+# subprocess shutdown and queued lifecycle operations can extend cleanup time.
+CLEANUP_INTERVAL = 1.0
 registry = RobotRegistry()
 
 
@@ -24,10 +28,17 @@ async def lifespan(app: FastAPI):
     """Own session state and reap managed Players when the server shuts down."""
     app.state.sessions = SessionRegistry()
     app.state.player_manager = PlayerManager()
+    cleanup = asyncio.create_task(_cleanup_loop())
     try:
         yield
     finally:
-        await app.state.player_manager.close()
+        cleanup.cancel()
+        try:
+            await cleanup
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await app.state.player_manager.close()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -100,6 +111,7 @@ async def heartbeat_robot(
         session is not None
         and session.matches_registration(robot)
         and session.is_active()
+        and app.state.player_manager.is_running(robot_id)
     ):
         configuration = _session_configuration(session)
     return {"robot_id": robot_id, "online": True, "session": configuration}
@@ -118,22 +130,60 @@ def _session_configuration(session: SessionRecord) -> dict[str, str | int]:
 async def _release_session(session: SessionRecord) -> None:
     """Hide the assignment and retain its reservation until the Player is reaped."""
     session.ready = False
+    session.busy = True
 
     # Even repeated request cancellation must not detach cleanup and race a
     # later connect or lifespan shutdown. Propagate it after the stop attempt.
     cleanup = asyncio.create_task(app.state.player_manager.stop(session.robot_id))
     cancelled = False
-    while not cleanup.done():
+    try:
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                cancelled = True
+        cleanup.result()
+        # Release here so a reclaiming connect can reserve again without yielding.
+        # A failed stop retains the slot, preventing reuse of a running Player.
+        app.state.sessions.remove(session)
+    finally:
+        session.busy = False
+        if cancelled:
+            # Shutdown must still observe cancellation if the stop also failed.
+            raise asyncio.CancelledError
+
+
+async def cleanup_sessions() -> None:
+    """Reap invalid sessions, leaving failed stops reserved for the next pass."""
+    registry.list_robots()
+    sessions = app.state.sessions
+    for session in sessions.records():
+        # Earlier stops yield: a request may already have removed/replaced a
+        # later snapshot entry. Never stop its replacement Player or an in-flight start.
+        if sessions.get(session.session_id) is not session or session.busy:
+            continue
+        if not session.is_active():
+            reason = "User lease expired or cleanup incomplete"
+        elif not session.matches_registration(registry.get_active(session.robot_id)):
+            reason = "Robot registration expired or changed"
+        elif not app.state.player_manager.is_running(session.robot_id):
+            reason = "Player exited"
+        else:
+            continue
+        LOGGER.info(
+            "Cleaning session %s for %s: %s", session.session_id, session.robot_id, reason
+        )
         try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            cancelled = True
-    cleanup.result()
-    # Release here so a reclaiming connect can reserve again without yielding.
-    # A failed stop retains the slot, preventing reuse of a running Player.
-    app.state.sessions.remove(session)
-    if cancelled:
-        raise asyncio.CancelledError
+            await _release_session(session)
+        except Exception:
+            LOGGER.exception("Session %s cleanup failed; will retry", session.session_id)
+
+
+async def _cleanup_loop() -> None:
+    """Reconcile on the server event loop, without threads or network requests."""
+    while True:
+        await asyncio.sleep(CLEANUP_INTERVAL)
+        await cleanup_sessions()
 
 
 @app.post("/robots/{robot_id}/connect")
@@ -150,13 +200,16 @@ async def connect_robot(
     if existing is not None:
         if not existing.ready:
             raise HTTPException(status_code=409, detail="Session is starting or stopping")
-        if existing.is_active() and existing.matches_registration(robot):
+        if (
+            existing.is_active() and existing.matches_registration(robot)
+            and app.state.player_manager.is_running(robot_id)
+        ):
             if existing.user_instance_id != request.instance_id:
                 raise HTTPException(status_code=409, detail="Session belongs to another User")
             sessions.activate(existing)
             return _session_configuration(existing)
-        # Reclaim expired or replaced registrations on explicit connection only.
-        # The reservation remains occupied while the old Player is being stopped.
+        # Explicit reconnect can reclaim an obsolete session before the periodic
+        # sweep. Its reservation remains occupied until the old Player is reaped.
         await _release_session(existing)
         robot = registry.get_active(robot_id)
         if robot is None:
@@ -194,9 +247,9 @@ async def heartbeat_session(
     session = app.state.sessions.get(session_id)
     if session is None or not session.matches_registration(
         registry.get_active(session.robot_id)
-    ):
+    ) or not app.state.player_manager.is_running(session.robot_id):
         raise HTTPException(
-            status_code=404, detail="Session not found or robot registration expired"
+            status_code=404, detail="Session not found or no longer available"
         )
     try:
         session = app.state.sessions.heartbeat(session_id, request.instance_id)
@@ -215,6 +268,6 @@ async def disconnect_session(session_id: UUID, request: HeartbeatRequest) -> Non
         raise HTTPException(status_code=404, detail="Session not found")
     if session.user_instance_id != request.instance_id:
         raise HTTPException(status_code=409, detail="Session belongs to another User")
-    if not session.ready:
+    if session.busy:
         raise HTTPException(status_code=409, detail="Session is starting or stopping")
     await _release_session(session)

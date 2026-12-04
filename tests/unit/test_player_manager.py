@@ -42,11 +42,16 @@ def test_concurrent_start_reuses_child_and_stop_reaps_it(monkeypatch):
             assert first is second
             assert children == [first]
             assert first.returncode is None
+            assert manager.is_running("robot_001")
             await manager.stop("robot_001")
             assert first.returncode is not None
+            assert not manager.is_running("robot_001")
             await manager.stop("robot_001")
             replacement = await manager.start("robot_001")
             assert replacement is not first
+            replacement.terminate()
+            await replacement.wait()
+            assert not manager.is_running("robot_001")
         finally:
             await manager.close()
         assert all(child.returncode is not None for child in children)
@@ -170,5 +175,29 @@ def test_close_reaps_all_children_and_rejects_new_starts(monkeypatch):
         await manager.close()
         with pytest.raises(RuntimeError, match="closed"):
             await manager.start("robot_001")
+
+    asyncio.run(scenario())
+
+
+def test_close_attempts_other_children_after_one_stop_fails(monkeypatch):
+    async def scenario():
+        children, _ = stub_player(monkeypatch, READY_CHILD)
+        manager = PlayerManager()
+        try:
+            await manager.start("robot_001")
+            await manager.start("robot_002")
+            with monkeypatch.context() as patch:
+                def fail():
+                    raise OSError("cannot signal child")
+
+                patch.setattr(children[0], "terminate", fail)
+                with pytest.raises(OSError):
+                    await manager.close()
+                assert children[0].returncode is None
+                assert children[1].returncode is not None
+            await manager.close()
+            assert children[0].returncode is not None
+        finally:
+            await manager.close()
 
     asyncio.run(scenario())
