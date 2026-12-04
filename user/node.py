@@ -51,18 +51,24 @@ class UserNode(Node):
             raise ValueError("user_id cannot be robot or player")
         super().__init__(user_id, namespace=robot_namespace(robot_id), context=context)
         self.user_id = user_id
-        self.command_pub = self.create_publisher(String, COMMAND_TOPIC, RELIABLE_QOS)
-        self.status_pub = self.create_publisher(String, STATUS_TOPIC, RELIABLE_QOS)
-        self.sensor_sub = self.create_subscription(
-            String, SENSOR_TOPIC, self.on_sensor, TELEMETRY_QOS
-        )
-        self.processed_sub = self.create_subscription(
-            String, PROCESSED_TOPIC, self.on_processed, TELEMETRY_QOS
-        )
-        self.status_sub = self.create_subscription(
-            String, STATUS_TOPIC, self.on_status, RELIABLE_QOS
-        )
-        self.get_logger().info("User monitoring; no automatic movement commands")
+        try:
+            self.command_pub = self.create_publisher(String, COMMAND_TOPIC, RELIABLE_QOS)
+            self.status_pub = self.create_publisher(String, STATUS_TOPIC, RELIABLE_QOS)
+            self.sensor_sub = self.create_subscription(
+                String, SENSOR_TOPIC, self.on_sensor, TELEMETRY_QOS
+            )
+            self.processed_sub = self.create_subscription(
+                String, PROCESSED_TOPIC, self.on_processed, TELEMETRY_QOS
+            )
+            self.status_sub = self.create_subscription(
+                String, STATUS_TOPIC, self.on_status, RELIABLE_QOS
+            )
+            self.get_logger().info("User monitoring; no automatic movement commands")
+        except BaseException:
+            # The caller never receives a failed constructor's node, and Context
+            # shutdown alone does not destroy its already-created endpoints.
+            self.destroy_node()
+            raise
 
     def publish_command(self, command: str) -> None:
         """Publish a validated command and its notification.
@@ -78,8 +84,13 @@ class UserNode(Node):
             source=self.user_id, status="command_sent", command=payload.command
         )
         self.command_pub.publish(encode_message(payload))
+        self.get_logger().info(
+            f"[COMMAND SENT] {payload.model_dump_json()} — awaiting [ROBOT ACK]"
+        )
         self.status_pub.publish(encode_message(notification))
-        self.get_logger().info(f"Command published: {payload.model_dump_json()}")
+        self.get_logger().info(
+            f"[USER DATA SENT] {notification.model_dump_json(exclude_none=True)}"
+        )
 
     def on_sensor(self, message: String) -> None:
         """Validate and log raw telemetry."""
@@ -88,7 +99,7 @@ class UserNode(Node):
         except ValidationError as exc:
             self.get_logger().warning(f"Invalid sensor: {exc}")
             return
-        self.get_logger().info(f"Sensor received: {payload.model_dump_json()}")
+        self.get_logger().info(f"[SENSOR] {payload.model_dump_json()}")
 
     def on_processed(self, message: String) -> None:
         """Validate and log Player analysis."""
@@ -97,7 +108,7 @@ class UserNode(Node):
         except ValidationError as exc:
             self.get_logger().warning(f"Invalid processed: {exc}")
             return
-        self.get_logger().info(f"Processed received: {payload.model_dump_json()}")
+        self.get_logger().info(f"[PLAYER] {payload.model_dump_json()}")
 
     def on_status(self, message: String) -> None:
         """Validate and log a participant's status notification."""
@@ -106,9 +117,13 @@ class UserNode(Node):
         except ValidationError as exc:
             self.get_logger().warning(f"Invalid status: {exc}")
             return
-        self.get_logger().info(
-            f"Status received: {payload.model_dump_json(exclude_none=True)}"
-        )
+        if payload.source == "robot":
+            label = f"[ROBOT ACK] {payload.movement}".upper()
+        elif payload.source == "player":
+            label = "[PLAYER STATUS]"
+        else:
+            label = "[USER STATUS]"
+        self.get_logger().info(f"{label} {payload.model_dump_json(exclude_none=True)}")
 
 
 def main() -> None:

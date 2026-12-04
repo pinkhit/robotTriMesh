@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from time import monotonic
-from uuid import UUID
+from uuid import UUID, uuid4
 
 # Seconds without a successful registration or heartbeat before ownership expires.
 # The window allows missed 2 s heartbeats; expiration does not stop robot hardware.
@@ -16,6 +16,7 @@ class RobotRecord:
     robot_id: str
     instance_id: UUID
     last_seen: float
+    registration_id: UUID
 
 
 class RobotRegistry:
@@ -58,9 +59,16 @@ class RobotRegistry:
         existing = self._get_active(robot_id, now)
         if existing is not None and existing.instance_id != instance_id:
             raise ValueError("Robot ID is already registered to a different instance")
-        record = RobotRecord(robot_id, instance_id, now)
+        # A process UUID survives reconnects, but its expired registration does
+        # not. Sessions bind to this identity so re-registration cannot revive one.
+        registration_id = existing.registration_id if existing is not None else uuid4()
+        record = RobotRecord(robot_id, instance_id, now, registration_id)
         self._robots[robot_id] = record
         return record
+
+    def get_active(self, robot_id: str) -> RobotRecord | None:
+        """Return the current owner without renewing its registration."""
+        return self._get_active(robot_id, monotonic())
 
     def heartbeat(self, robot_id: str, instance_id: UUID) -> RobotRecord:
         """Refresh an active registration belonging to the supplied instance.
@@ -83,7 +91,7 @@ class RobotRegistry:
             raise KeyError(robot_id)
         if existing.instance_id != instance_id:
             raise ValueError("Robot ID is registered to a different instance")
-        record = RobotRecord(robot_id, instance_id, now)
+        record = RobotRecord(robot_id, instance_id, now, existing.registration_id)
         self._robots[robot_id] = record
         return record
 

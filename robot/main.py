@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import os
 import signal
 import time
 from types import FrameType
@@ -10,16 +11,39 @@ from uuid import UUID, uuid4
 
 import httpx
 
+from robot.lifecycle import RobotLifecycle
+from robot.simulator import SimulatedJetBot
+from shared.session import SessionConfiguration
 from shared.topics import robot_namespace
 
-# Pause after each successful request. Two seconds leaves room within the cloud's
-# 8 s expiry window; request duration also adds to the interval.
+# Schedule after each successful request, leaving room within the cloud's
+# 8 s expiry window. Request and lifecycle work also add to the interval.
 HEARTBEAT_INTERVAL = 2.0
 # Pause after transient failures to avoid a tight retry loop during an outage.
 RETRY_INTERVAL = 2.0
 # Seconds per connect/read/write/pool phase, not a total request deadline.
 REQUEST_TIMEOUT = 2.0
+# Maximum wait for ROS work before checking the next HTTP deadline.
+SPIN_INTERVAL = 0.05
 LOGGER = logging.getLogger(__name__)
+
+
+def _update_session(
+    current: UUID | None, assigned: UUID | None, lifecycle: RobotLifecycle
+) -> UUID | None:
+    """Apply session changes serially; unchanged assignments leave ROS untouched."""
+    if current != assigned:
+        if current is not None:
+            lifecycle.deactivate()
+        if assigned is not None:
+            lifecycle.activate()
+        if assigned is None:
+            LOGGER.info("Session removed: %s", current)
+        elif current is None:
+            LOGGER.info("Session assigned: %s", assigned)
+        else:
+            LOGGER.info("Session replaced: %s -> %s", current, assigned)
+    return assigned
 
 
 def run_agent(robot_id: str, instance_id: UUID, client: httpx.Client) -> None:
@@ -34,49 +58,87 @@ def run_agent(robot_id: str, instance_id: UUID, client: httpx.Client) -> None:
     Raises:
         httpx.HTTPStatusError: For conflicts or other non-retryable HTTP responses.
         httpx.RequestError: For non-transient request errors, such as a bad scheme.
+        ValueError: If the local robot ID or ROS_DOMAIN_ID is invalid.
+        Exception: ROS lifecycle and callback failures propagate after cleanup.
     """
+    robot_namespace(robot_id)
+    domain_id = int(os.environ.get("ROS_DOMAIN_ID", "0"))
+    lifecycle = RobotLifecycle(robot_id, SimulatedJetBot())
+    session_id: UUID | None = None
     registered = False
     unavailable = False
-    while True:
-        path = f"/robots/{robot_id}/heartbeat" if registered else "/robots/register"
-        payload = {"instance_id": str(instance_id)}
-        if not registered:
-            payload["robot_id"] = robot_id
-        try:
-            response = client.post(path, json=payload)
-            if registered and response.status_code == 404:
-                # Restart or expiry may remove our record. Re-register with the
-                # same UUID; a heartbeat alone cannot recreate the registration.
-                LOGGER.warning("Registration missing or expired; registering again")
-                registered = False
+    next_request = time.monotonic()
+    try:
+        while True:
+            # A full heartbeat sleep would starve ROS. Monotonic deadlines let
+            # callbacks run between requests without wall-clock changes or bursts
+            # of catch-up requests after a slow operation.
+            remaining = next_request - time.monotonic()
+            if remaining > 0:
+                if session_id is None:
+                    time.sleep(remaining)
+                else:
+                    lifecycle.spin_once(timeout_sec=min(SPIN_INTERVAL, remaining))
                 continue
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            if not exc.response.is_server_error:
-                raise
-            failure = f"HTTP {exc.response.status_code}"
-        except (
-            httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError
-        ) as exc:
-            failure = str(exc)
-        else:
-            if unavailable:
-                LOGGER.info("Cloud connection recovered")
-                unavailable = False
-            if not registered:
-                LOGGER.info("Registered robot %s (instance %s)", robot_id, instance_id)
-                registered = True
-            time.sleep(HEARTBEAT_INTERVAL)
-            continue
 
-        # Log the outage transition once, rather than every failed heartbeat.
-        if not unavailable:
-            LOGGER.warning(
-                "Cloud connection lost or unavailable (%s); retrying every %.0f s",
-                failure, RETRY_INTERVAL,
-            )
-        unavailable = True
-        time.sleep(RETRY_INTERVAL)
+            path = f"/robots/{robot_id}/heartbeat" if registered else "/robots/register"
+            payload = {"instance_id": str(instance_id)}
+            if not registered:
+                payload["robot_id"] = robot_id
+            assigned_id = None
+            try:
+                response = client.post(path, json=payload)
+                registration_lost = registered and response.status_code == 404
+                if not registration_lost:
+                    response.raise_for_status()
+                    if registered:
+                        # Missing/invalid configuration is not a null assignment.
+                        # Never change the local ROS environment to match the cloud.
+                        assignment = response.json()["session"]
+                        if assignment is not None:
+                            configuration = SessionConfiguration.model_validate(assignment)
+                            configuration.validate_for(robot_id, domain_id)
+                            assigned_id = configuration.session_id
+            except httpx.HTTPStatusError as exc:
+                if not exc.response.is_server_error:
+                    raise
+                failure = f"HTTP {exc.response.status_code}"
+            except (
+                httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError
+            ) as exc:
+                failure = str(exc)
+            except (ValueError, KeyError, TypeError) as exc:
+                failure = f"Invalid session configuration: {exc}"
+            else:
+                # Keep ROS operations outside the HTTP/configuration try block:
+                # lifecycle failures must propagate, not enter the network retry loop.
+                session_id = _update_session(session_id, assigned_id, lifecycle)
+                if registration_lost:
+                    LOGGER.warning("Registration missing or expired; registering again")
+                    registered = False
+                    next_request = time.monotonic()
+                    continue
+                if unavailable:
+                    LOGGER.info("Cloud connection recovered")
+                    unavailable = False
+                if not registered:
+                    LOGGER.info("Registered robot %s (instance %s)", robot_id, instance_id)
+                    registered = True
+                next_request = time.monotonic() + HEARTBEAT_INTERVAL
+                continue
+
+            # An unreachable or invalid control plane cannot authorize continued
+            # motion. Destroy the ROS session and stop hardware before retrying.
+            session_id = _update_session(session_id, None, lifecycle)
+            if not unavailable:
+                LOGGER.warning(
+                    "Cloud connection lost or unavailable (%s); retrying every %.0f s",
+                    failure, RETRY_INTERVAL,
+                )
+            unavailable = True
+            next_request = time.monotonic() + RETRY_INTERVAL
+    finally:
+        lifecycle.deactivate()
 
 
 def _handle_sigterm(_signum: int, _frame: FrameType | None) -> NoReturn:
@@ -85,13 +147,14 @@ def _handle_sigterm(_signum: int, _frame: FrameType | None) -> NoReturn:
 
 
 def main() -> None:
-    """Run the cloud-facing agent without constructing or starting a ROS node."""
+    """Run one Robot Agent, activating ROS only for a current cloud session."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--robot-id", required=True)
-    parser.add_argument("--cloud-url", required=True)
+    parser.add_argument("--cloud-url", default=os.environ.get("CLOUD_URL", "http://cloud:8000"))
     args = parser.parse_args()
     try:
         robot_namespace(args.robot_id)
+        int(os.environ.get("ROS_DOMAIN_ID", "0"))
     except ValueError as exc:
         parser.error(str(exc))
 
