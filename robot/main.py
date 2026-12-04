@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import os
 import signal
 import time
 from types import FrameType
@@ -9,6 +10,7 @@ from typing import NoReturn
 from uuid import UUID, uuid4
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field
 
 from shared.topics import robot_namespace
 
@@ -20,6 +22,29 @@ RETRY_INTERVAL = 2.0
 # Seconds per connect/read/write/pool phase, not a total request deadline.
 REQUEST_TIMEOUT = 2.0
 LOGGER = logging.getLogger(__name__)
+
+
+class SessionConfiguration(BaseModel):
+    """Cloud assignment validated before any future ROS session activation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    session_id: UUID
+    robot_id: str
+    ros_domain_id: int = Field(strict=True, ge=0)
+    namespace: str
+
+
+def _update_session(current: UUID | None, assigned: UUID | None) -> UUID | None:
+    """Log assignment transitions, leaving unchanged heartbeats quiet."""
+    if current != assigned:
+        if assigned is None:
+            LOGGER.info("Session removed: %s", current)
+        elif current is None:
+            LOGGER.info("Session assigned: %s", assigned)
+        else:
+            LOGGER.info("Session replaced: %s -> %s", current, assigned)
+    return assigned
 
 
 def run_agent(robot_id: str, instance_id: UUID, client: httpx.Client) -> None:
@@ -34,7 +59,11 @@ def run_agent(robot_id: str, instance_id: UUID, client: httpx.Client) -> None:
     Raises:
         httpx.HTTPStatusError: For conflicts or other non-retryable HTTP responses.
         httpx.RequestError: For non-transient request errors, such as a bad scheme.
+        ValueError: If the local robot ID or ROS_DOMAIN_ID is invalid.
     """
+    namespace = robot_namespace(robot_id)
+    domain_id = int(os.environ.get("ROS_DOMAIN_ID", "0"))
+    session_id: UUID | None = None
     registered = False
     unavailable = False
     while True:
@@ -48,17 +77,39 @@ def run_agent(robot_id: str, instance_id: UUID, client: httpx.Client) -> None:
                 # Restart or expiry may remove our record. Re-register with the
                 # same UUID; a heartbeat alone cannot recreate the registration.
                 LOGGER.warning("Registration missing or expired; registering again")
+                session_id = _update_session(session_id, None)
                 registered = False
                 continue
             response.raise_for_status()
+            if registered:
+                # Missing/invalid configuration is not a null assignment. Reject
+                # it without changing the local ROS environment to match the cloud.
+                assignment = response.json()["session"]
+                assigned_id = None
+                if assignment is not None:
+                    configuration = SessionConfiguration.model_validate(assignment)
+                    if (
+                        configuration.robot_id != robot_id
+                        or configuration.namespace != namespace
+                        or configuration.ros_domain_id != domain_id
+                    ):
+                        raise ValueError("Session does not match the local robot/ROS settings")
+                    assigned_id = configuration.session_id
+                session_id = _update_session(session_id, assigned_id)
         except httpx.HTTPStatusError as exc:
             if not exc.response.is_server_error:
+                session_id = _update_session(session_id, None)
                 raise
             failure = f"HTTP {exc.response.status_code}"
         except (
             httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError
         ) as exc:
             failure = str(exc)
+        except httpx.RequestError:
+            session_id = _update_session(session_id, None)
+            raise
+        except (ValueError, KeyError, TypeError) as exc:
+            failure = f"Invalid session configuration: {exc}"
         else:
             if unavailable:
                 LOGGER.info("Cloud connection recovered")
@@ -69,6 +120,8 @@ def run_agent(robot_id: str, instance_id: UUID, client: httpx.Client) -> None:
             time.sleep(HEARTBEAT_INTERVAL)
             continue
 
+        # An assignment is no longer trusted after losing contact with the cloud.
+        session_id = _update_session(session_id, None)
         # Log the outage transition once, rather than every failed heartbeat.
         if not unavailable:
             LOGGER.warning(
@@ -125,6 +178,9 @@ def main() -> None:
         raise SystemExit(1) from exc
     except (httpx.RequestError, httpx.InvalidURL) as exc:
         LOGGER.error("Cannot use cloud URL %s: %s", args.cloud_url, exc)
+        raise SystemExit(1) from exc
+    except ValueError as exc:
+        LOGGER.error("Invalid Robot Agent configuration: %s", exc)
         raise SystemExit(1) from exc
     finally:
         signal.signal(signal.SIGTERM, previous_handler)
