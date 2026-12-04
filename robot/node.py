@@ -31,21 +31,27 @@ class RobotNode(Node):
 
         Args:
             robot_id: Identifier accepted by robot_namespace().
-            hardware: Movement and sensor implementation owned by this node.
+            hardware: Borrowed movement and sensor implementation; caller owns it.
             context: Initialized ROS context, or the process default.
         """
         super().__init__("robot", namespace=robot_namespace(robot_id), context=context)
         self._hardware = hardware
-        self.sensor_pub = self.create_publisher(String, SENSOR_TOPIC, TELEMETRY_QOS)
-        self.status_pub = self.create_publisher(String, STATUS_TOPIC, RELIABLE_QOS)
-        self.command_sub = self.create_subscription(
-            String, COMMAND_TOPIC, self.on_command, RELIABLE_QOS
-        )
-        self.status_sub = self.create_subscription(
-            String, STATUS_TOPIC, self.on_status, RELIABLE_QOS
-        )
-        self.sensor_timer = self.create_timer(1.0, self.publish_sensor)
-        self.get_logger().info("Robot initialized")
+        try:
+            self.sensor_pub = self.create_publisher(String, SENSOR_TOPIC, TELEMETRY_QOS)
+            self.status_pub = self.create_publisher(String, STATUS_TOPIC, RELIABLE_QOS)
+            self.command_sub = self.create_subscription(
+                String, COMMAND_TOPIC, self.on_command, RELIABLE_QOS
+            )
+            self.status_sub = self.create_subscription(
+                String, STATUS_TOPIC, self.on_status, RELIABLE_QOS
+            )
+            self.sensor_timer = self.create_timer(1.0, self.publish_sensor)
+            self.get_logger().info("Robot initialized")
+        except BaseException:
+            # A failed constructor returns no node to its caller. Release any
+            # endpoints already created here; shutting down Context is insufficient.
+            self.destroy_node()
+            raise
 
     def publish_sensor(self) -> None:
         """Read hardware and publish validated telemetry."""
