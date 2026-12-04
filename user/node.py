@@ -84,8 +84,13 @@ class UserNode(Node):
             source=self.user_id, status="command_sent", command=payload.command
         )
         self.command_pub.publish(encode_message(payload))
+        self.get_logger().info(
+            f"[COMMAND SENT] {payload.model_dump_json()} — awaiting [ROBOT ACK]"
+        )
         self.status_pub.publish(encode_message(notification))
-        self.get_logger().info(f"Command published: {payload.model_dump_json()}")
+        self.get_logger().info(
+            f"[USER DATA SENT] {notification.model_dump_json(exclude_none=True)}"
+        )
 
     def on_sensor(self, message: String) -> None:
         """Validate and log raw telemetry."""
@@ -94,7 +99,7 @@ class UserNode(Node):
         except ValidationError as exc:
             self.get_logger().warning(f"Invalid sensor: {exc}")
             return
-        self.get_logger().info(f"Sensor received: {payload.model_dump_json()}")
+        self.get_logger().info(f"[SENSOR] {payload.model_dump_json()}")
 
     def on_processed(self, message: String) -> None:
         """Validate and log Player analysis."""
@@ -103,7 +108,7 @@ class UserNode(Node):
         except ValidationError as exc:
             self.get_logger().warning(f"Invalid processed: {exc}")
             return
-        self.get_logger().info(f"Processed received: {payload.model_dump_json()}")
+        self.get_logger().info(f"[PLAYER] {payload.model_dump_json()}")
 
     def on_status(self, message: String) -> None:
         """Validate and log a participant's status notification."""
@@ -112,9 +117,13 @@ class UserNode(Node):
         except ValidationError as exc:
             self.get_logger().warning(f"Invalid status: {exc}")
             return
-        self.get_logger().info(
-            f"Status received: {payload.model_dump_json(exclude_none=True)}"
-        )
+        if payload.source == "robot":
+            label = f"[ROBOT ACK] {payload.movement}".upper()
+        elif payload.source == "player":
+            label = "[PLAYER STATUS]"
+        else:
+            label = "[USER STATUS]"
+        self.get_logger().info(f"{label} {payload.model_dump_json(exclude_none=True)}")
 
 
 def main() -> None:

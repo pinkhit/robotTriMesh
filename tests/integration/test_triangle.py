@@ -39,7 +39,7 @@ def spin_until(
         executor.spin_once(timeout_sec=0.05)
 
 
-def test_application_triangle_and_shutdown() -> None:
+def test_application_triangle_and_shutdown(capfd) -> None:
     context = Context()
     context.init(args=[], domain_id=177)
     executor = SingleThreadedExecutor(context=context)
@@ -47,6 +47,13 @@ def test_application_triangle_and_shutdown() -> None:
     hardware = Mock(spec=RobotHardware)
     hardware.read_sensor.return_value = 25.5
     nodes = []
+    captured_logs = []
+
+    def logged(*messages):
+        output = capfd.readouterr()
+        captured_logs.append(output.out + output.err)
+        return all(message in "".join(captured_logs) for message in messages)
+
     try:
         robot = RobotNode("robot_001", hardware, context=context)
         nodes.append(robot)
@@ -120,6 +127,10 @@ def test_application_triangle_and_shutdown() -> None:
             spin_until(executor, lambda: (
                 acknowledgment in received[STATUS_TOPIC]
                 and notification in received[STATUS_TOPIC]
+                and logged(
+                    f"[ROBOT ACK] {movement.upper()} {acknowledgment}",
+                    f"[USER DATA RECEIVED] {notification}",
+                )
             ))
         hardware.forward.assert_called_once_with()
         hardware.stop.assert_called_once_with()
@@ -132,3 +143,11 @@ def test_application_triangle_and_shutdown() -> None:
         finally:
             context.try_shutdown()
     assert hardware.stop.call_count == 2  # Command stop plus node destruction.
+    output = capfd.readouterr()
+    logs = "".join(captured_logs) + output.out + output.err
+    assert '[SENSOR] {"state":25.5}' in logs
+    assert '[PLAYER] {"state":25.5,"status":"normal"}' in logs
+    for command, movement in (("forward", "FORWARD"), ("stop", "STOPPED")):
+        assert f'[COMMAND SENT] {{"command":"{command}"}}' in logs
+        assert f'[ROBOT ACK] {movement} {{"source":"robot","movement":"{movement.lower()}"}}' in logs
+        assert f'[USER DATA SENT] {{"source":"user_001","status":"command_sent","command":"{command}"}}' in logs

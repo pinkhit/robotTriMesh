@@ -70,9 +70,8 @@ class PlayerNode(Node):
         except ValidationError as exc:
             self.get_logger().warning(f"Invalid status: {exc}")
             return
-        self.get_logger().info(
-            f"Status received: {payload.model_dump_json(exclude_none=True)}"
-        )
+        label = "[USER DATA RECEIVED]" if payload.source not in ("robot", "player") else "[STATUS]"
+        self.get_logger().info(f"{label} {payload.model_dump_json(exclude_none=True)}")
 
 
 def main() -> None:

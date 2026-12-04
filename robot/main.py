@@ -150,7 +150,7 @@ def main() -> None:
     """Run one Robot Agent, activating ROS only for a current cloud session."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--robot-id", required=True)
-    parser.add_argument("--cloud-url", required=True)
+    parser.add_argument("--cloud-url", default=os.environ.get("CLOUD_URL", "http://cloud:8000"))
     args = parser.parse_args()
     try:
         robot_namespace(args.robot_id)

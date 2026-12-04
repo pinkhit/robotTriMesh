@@ -168,9 +168,11 @@ def test_ros_errors_propagate_instead_of_retrying(lifecycle, method):
     assert lifecycle.deactivate.call_count == (2 if method == "deactivate" else 1)
 
 
-@pytest.mark.parametrize("shutdown", ["interrupt", "sigterm", "conflict"])
+@pytest.mark.parametrize("shutdown,url_source", [
+    ("interrupt", "explicit"), ("sigterm", "environment"), ("conflict", "default"),
+])
 def test_main_closes_client_on_shutdown(
-    monkeypatch: pytest.MonkeyPatch, lifecycle, shutdown: str,
+    monkeypatch: pytest.MonkeyPatch, lifecycle, shutdown: str, url_source: str,
 ) -> None:
     logger = Mock(spec=logging.Logger)
     monkeypatch.setattr(agent, "LOGGER", logger)
@@ -184,9 +186,13 @@ def test_main_closes_client_on_shutdown(
     identity = Mock(return_value=INSTANCE_ID)
     monkeypatch.setattr(agent.httpx, "Client", constructor)
     monkeypatch.setattr(agent, "uuid4", identity)
-    monkeypatch.setattr(sys, "argv", [
-        "robot.main", "--robot-id", "robot_001", "--cloud-url", "http://cloud:8000"
-    ])
+    monkeypatch.setenv("CLOUD_URL", "http://environment:8000")
+    arguments = ["robot.main", "--robot-id", "robot_001"]
+    if url_source == "explicit":
+        arguments += ["--cloud-url", "http://explicit:8000"]
+    elif url_source == "default":
+        monkeypatch.delenv("CLOUD_URL")
+    monkeypatch.setattr(sys, "argv", arguments)
     if shutdown == "sigterm":
         monkeypatch.setattr(
             agent.time, "sleep", lambda seconds: signal.raise_signal(signal.SIGTERM)
@@ -208,3 +214,7 @@ def test_main_closes_client_on_shutdown(
     agent.RobotLifecycle.assert_called_once_with("robot_001", agent.SimulatedJetBot.return_value)
     identity.assert_called_once_with()
     assert constructor.call_args.kwargs["timeout"] == httpx.Timeout(2.0)
+    assert constructor.call_args.kwargs["base_url"] == {
+        "explicit": "http://explicit:8000", "environment": "http://environment:8000",
+        "default": "http://cloud:8000",
+    }[url_source]
