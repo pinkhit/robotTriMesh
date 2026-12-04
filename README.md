@@ -173,7 +173,7 @@ make test-unit         # Unit tests
 make test-integration  # ROS integration tests
 ```
 
-**Verified on an Intel Mac using Docker:** a fresh clone of commit `8aee630`, rebuilt with `docker compose build --no-cache --pull dev`, completed successfully. All **144 tests passed** in 6.23 seconds, with one non-fatal Starlette/HTTPX deprecation warning. The build took approximately 85 seconds on the test machine.
+**Verified on an Intel Mac using Docker:** a fresh clone of commit `8aee630`, rebuilt with `docker compose build --no-cache --pull dev`, completed successfully. All **149 tests passed** in 6.23 seconds, with one non-fatal Starlette/HTTPX deprecation warning. The build took approximately 85 seconds on the test machine.
 
 Tests cover message validation, hardware simulation, Robot registration and expiry, session ownership, Player startup/termination, cancellation races, automatic cleanup and real ROS 2 communication between nodes. Cross-container development checks also exercised interactive movement, reconnection and participant failure.
 
@@ -197,11 +197,53 @@ robot/          Robot Agent, ROS node, hardware interface and simulator
 user/           Discovery and interactive CLI, session connection, ROS node
 shared/         Message schemas, topics, QoS and session configuration
 tests/          Unit and ROS integration tests
+benchmarks/     Standalone latency benchmark and recorded results
 Dockerfile      ROS 2 and Python runtime
 compose.yaml    Container configuration and networking
 Makefile        Optional build, demo and test shortcuts
 .devcontainer/  Optional VS Code development environment
 ```
+
+## Performance Benchmark
+
+Measures application-level command acknowledgment round-trip latency: **User → DDS → Robot → simulated SDK → DDS → User**, using `perf_counter_ns()` within the User process.
+
+With the Cloud (`make up`) and target Robot Agent (`make robot`) running, without another controlling User:
+
+```bash
+make benchmark
+make benchmark ID=robot_002 SAMPLES=300  # Requires make robot ID=robot_002
+
+# Without Make:
+docker compose run --rm -T --no-deps user python3 -m benchmarks.latency --robot-id robot_001 --samples 300
+```
+
+The benchmark automatically establishes a session, spawns a Player, maintains heartbeats and attempts resource cleanup on exit. It excludes 10 warm-up commands and aborts on a three-second acknowledgment timeout.
+
+### Scalability Results
+
+Tested on an Intel Mac with Docker Desktop (16 logical CPUs, 7.75 GiB RAM), using 300 measured commands per session with synchronized, overlapping workloads.
+
+**All 4,500 measured commands were acknowledged successfully, with zero timeouts.**
+
+| Sessions | Mean RTT (ms) | p95 (ms) | p99 (ms) | Total CPU (%) | Cloud RAM (MiB) | Total RAM (MiB) | Setup (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 6.68 | 7.97 | 9.03 | 17.27 | 80.5 | 186.8 | 1.88 |
+| 2 | 6.69 | 8.45 | 10.81 | 34.40 | 125.0 | 337.9 | 2.41 |
+| 4 | 7.10 | 9.86 | 11.98 | 69.67 | 216.3 | 644.6 | 4.52 |
+| 8 | 7.02 | 11.99 | 17.07 | 130.71 | 402.0 | 1,262.8 | 5.69 |
+
+Resource figures are workload averages. 100% CPU represents one logical CPU. Setup measures mean connection-to-DDS-readiness time.
+
+**Key findings:**
+
+- **Latency:** Mean RTT remained approximately 7 ms, while p99 increased from 9.0 to 17.1 ms.
+- **Resource consumption:** CPU and memory grew approximately linearly. Each additional active session added roughly 154 MiB across all containers, of which approximately 46 MiB was attributable to the Cloud container.
+- **Session establishment:** Mean readiness time increased from 1.88 to 5.69 seconds. Serialized Player startup and heartbeat-driven Robot activation are plausible contributors.
+
+These experiments used simulated hardware, shared-host networking and one run per concurrency level. They demonstrate concurrent operation under the tested workload, not maximum system capacity or physical actuation performance.
+
+See the [Scalability Study](benchmarks/SCALABILITY.md) for methodology, reproduction instructions, the recorded summary and limitations.
 
 ## Assumptions and limitations
 
@@ -212,4 +254,4 @@ Makefile        Optional build, demo and test shortcuts
 - HTTP and DDS are unauthenticated and unencrypted. Instance UUIDs and namespaces are not security boundaries, and DDS topics do not isolate successive sessions. Use only in a trusted demonstration environment.
 - Synchronous HTTP and blocking callbacks can delay ROS processing and failure detection. Cleanup intervals are nominal; a hung but running Player is not detected. This is not a hard real-time or safety-certified system.
 - Best-effort telemetry may be dropped; command acknowledgment confirms the simulated SDK call, not measured physical movement.
-- No dedicated latency benchmark is included; build and test durations above are not message latency measurements.
+- The latency benchmark covers a small same-host simulation, not physical hardware, WAN conditions or production-scale load.

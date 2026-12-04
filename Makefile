@@ -3,8 +3,9 @@
 
 COMPOSE := docker compose
 ID ?= robot_001
+SAMPLES ?= 100
 
-.PHONY: help build up down robot list connect logs test test-unit test-integration
+.PHONY: help build up down robot list connect logs test test-unit test-integration benchmark
 
 help:
 	@echo "Robot Triangle Mesh"
@@ -24,8 +25,10 @@ help:
 	@echo "  make test              Run all tests"
 	@echo "  make test-unit         Run unit tests"
 	@echo "  make test-integration  Run integration tests"
+	@echo "  make benchmark         Measure command-to-Robot-ACK latency"
 	@echo ""
 	@echo "Override robot ID with ID=robot_002"
+	@echo "Override benchmark samples with SAMPLES=200"
 
 build:
 	$(COMPOSE) build dev
@@ -56,3 +59,6 @@ test-unit:
 
 test-integration:
 	$(COMPOSE) run --rm --no-deps dev python3 -m pytest tests/integration -q
+
+benchmark:
+	$(COMPOSE) run --rm -T --no-deps user python3 -m benchmarks.latency --robot-id "$(ID)" --samples "$(SAMPLES)"

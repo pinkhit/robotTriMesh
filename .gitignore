@@ -23,3 +23,9 @@ security/generated/
 
 # Logs
 *.log
+
+# Generated benchmark artifacts; retain the recorded matrix summary.
+/benchmarks/**/*.json
+/benchmarks/**/*.jsonl
+/benchmarks/**/cloud-processes.txt
+!/benchmarks/scalability-results/summary.json
