@@ -118,6 +118,44 @@ def test_stop_kills_and_reaps_child_that_ignores_sigterm(monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_interrupted_stop_keeps_child_owned_for_retry(monkeypatch, cancel):
+    async def scenario():
+        children, _ = stub_player(monkeypatch, READY_CHILD)
+        manager = PlayerManager()
+        entered = asyncio.Event()
+
+        async def interrupt(process):
+            if not cancel:
+                raise TimeoutError("exit was not confirmed")
+            entered.set()
+            await asyncio.Event().wait()
+
+        try:
+            child = await manager.start("robot_001")
+            with monkeypatch.context() as patch:
+                patch.setattr(manager, "_terminate", interrupt)
+                if cancel:
+                    stopping = asyncio.create_task(manager.stop("robot_001"))
+                    try:
+                        await asyncio.wait_for(entered.wait(), timeout=2.0)
+                    finally:
+                        stopping.cancel()
+                        await asyncio.gather(stopping, return_exceptions=True)
+                    assert stopping.cancelled()
+                else:
+                    with pytest.raises(TimeoutError):
+                        await manager.stop("robot_001")
+                assert child.returncode is None
+            await manager.stop("robot_001")
+            assert child.returncode is not None
+            assert len(children) == 1
+        finally:
+            await manager.close()
+
+    asyncio.run(scenario())
+
+
 def test_close_reaps_all_children_and_rejects_new_starts(monkeypatch):
     async def scenario():
         children, _ = stub_player(monkeypatch, READY_CHILD)

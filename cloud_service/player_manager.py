@@ -90,7 +90,11 @@ class PlayerManager:
             return process
 
     async def stop(self, robot_id: str) -> None:
-        """Terminate and reap a robot's Player; absent IDs are safe to stop."""
+        """Terminate and reap a Player; absent IDs are safe to stop.
+
+        Failure or cancellation retains its handle for a later stop() or close().
+        Callers must retain their session reservation until stop() succeeds.
+        """
         async with self._lock:
             process = self._processes.get(robot_id)
             if process is not None:

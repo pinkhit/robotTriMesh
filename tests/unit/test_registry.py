@@ -91,6 +91,7 @@ def test_registry_uses_server_monotonic_time(clock: Mock) -> None:
     assert first.robot_id == refreshed.robot_id == "robot_001"
     assert first.instance_id == refreshed.instance_id == heartbeat.instance_id
     assert heartbeat.instance_id == instance_id
+    assert first.registration_id == refreshed.registration_id == heartbeat.registration_id
     assert (first.last_seen, refreshed.last_seen, heartbeat.last_seen) == (
         10.0, 15.0, 16.0
     )
@@ -108,7 +109,7 @@ def test_heartbeat_renews_registration_until_timeout(
         "/robots/robot_001/heartbeat", json={"instance_id": INSTANCE_ID}
     )
     assert renewed.status_code == 200
-    assert renewed.json() == {"robot_id": "robot_001", "online": True}
+    assert renewed.json() == {"robot_id": "robot_001", "online": True, "session": None}
 
     clock.return_value = 18.0
     assert client.get("/robots").json() == [{"robot_id": "robot_001", "online": True}]
