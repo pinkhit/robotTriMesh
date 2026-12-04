@@ -5,27 +5,13 @@ from typing import Literal
 
 
 def _finite_float(value: object, name: str) -> float:
-    """Validate a numeric input before use.
-
-    Args:
-        value: Input to validate.
-        name: Parameter name used in validation errors.
-
-    Returns:
-        The input converted to a finite float.
-
-    Raises:
-        TypeError: If the input is a boolean, or is neither an int nor a float.
-        ValueError: If the input cannot be represented as a finite float.
-    """
+    """Convert a finite int or float, excluding bool, before changing state."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be an int or float, excluding bool")
     try:
         result = float(value)
     except OverflowError as exc:
-        raise ValueError(
-            f"{name} must be representable as a finite float"
-        ) from exc
+        raise ValueError(f"{name} must be representable as a finite float") from exc
     if not math.isfinite(result):
         raise ValueError(f"{name} must be finite")
     return result
@@ -62,9 +48,7 @@ class SimulatedJetBot:
         return "stopped" if self._motor_speed == 0.0 else "forward"
 
     def forward(self, speed: float = 1.0) -> None:
-        """Set the forward motor speed.
-
-        Rejected commands leave the simulator state unchanged.
+        """Set forward speed; rejected commands leave state unchanged.
 
         Args:
             speed: Normalized speed in [0.0, 1.0]. Zero stops the robot.
