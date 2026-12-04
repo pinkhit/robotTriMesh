@@ -4,6 +4,50 @@ A Python 3.12 application connecting a simulated Robot, a cloud-side Player, and
 a User through a ROS 2 publish/subscribe mesh using Fast DDS. Docker provides the
 development and runtime environment.
 
+## Quick Start
+
+Prerequisites: Docker with Docker Compose v2 and Make. No local ROS or Python installation is required.
+
+```bash
+git clone https://github.com/pinkhit/robotTriMesh.git
+cd robotTriMesh
+make build
+make up
+```
+
+Start a Robot Agent in a separate terminal:
+
+```bash
+make robot
+```
+
+Discover and connect to the robot from another terminal:
+
+```bash
+make list
+make connect
+```
+
+Once connected, enter `forward`, `stop`, or `disconnect`.
+
+To run the automated test suite:
+
+```bash
+make test
+```
+
+To inspect Cloud Service and Player logs:
+
+```bash
+make logs
+```
+
+Disconnect the User and stop the Robot Agent with Ctrl-C before shutting down:
+
+```bash
+make down
+```
+
 ## Simulated SDK
 
 `RobotHardware` is a `typing.Protocol` defining `forward`, `stop`, and
